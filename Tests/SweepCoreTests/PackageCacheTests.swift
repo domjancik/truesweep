@@ -143,3 +143,45 @@ private func temp() throws -> String {
     #expect(keys == [PackageKey(.pypi, "numpy", "2.1.0"), PackageKey(.pypi, "typing-extensions", "4.12.2")])
     #expect(index.entries.contains { $0.path.hasSuffix("/wheels-v6") && $0.kind == .regenerable })
 }
+
+@Test func pnpmEntryKeepsContentFilesOtherPackagesUse() throws {
+    let store = try temp() + "/pnpm/store/v10"
+    defer { try? FileManager.default.removeItem(atPath: store) }
+    let fm = FileManager.default
+    func integrity(_ byte: UInt8) -> String { "sha512-" + Data(repeating: byte, count: 64).base64EncodedString() }
+    func content(_ byte: UInt8) -> String { PackageCacheIndex.contentPath(root: store, integrity: integrity(byte), flat: true)! }
+    for byte: UInt8 in [0x11, 0x22, 0x33] {
+        try fm.createDirectory(atPath: (content(byte) as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        fm.createFile(atPath: content(byte), contents: Data(count: 5000))
+    }
+    try fm.createDirectory(atPath: store + "/index/aa", withIntermediateDirectories: true)
+    func index(_ name: String, _ files: [String: UInt8]) throws {
+        let json: [String: Any] = ["name": name, "version": "1.0.0",
+                                   "files": files.mapValues { ["integrity": integrity($0), "mode": 420, "size": 5000] }]
+        try JSONSerialization.data(withJSONObject: json).write(to: URL(fileURLWithPath: store + "/index/aa/h-\(name)@1.0.0.json"))
+    }
+    try index("solo", ["a.js": 0x11, "shared.js": 0x22])
+    try index("other", ["b.js": 0x33, "shared.js": 0x22])
+
+    #expect(PackageCacheIndex.detect(path: store, childNames: ["files", "index", "projects"]) == .pnpm)
+    let entry = PackageCacheIndex(kind: .pnpm, path: store).entries.first { $0.key?.name == "solo" }!
+    #expect(entry.companions == [content(0x11)])
+    #expect(entry.allPaths.first!.hasSuffix("h-solo@1.0.0.json"))
+}
+
+@Test func readsWheelNameFromZipCentralDirectory() throws {
+    let dir = try temp()
+    defer { try? FileManager.default.removeItem(atPath: dir) }
+    try FileManager.default.createDirectory(atPath: dir + "/src/Typing_Extensions-4.12.2.dist-info", withIntermediateDirectories: true)
+    try "Name: typing_extensions".write(toFile: dir + "/src/Typing_Extensions-4.12.2.dist-info/METADATA", atomically: true, encoding: .utf8)
+    try "x = 1".write(toFile: dir + "/src/typing_extensions.py", atomically: true, encoding: .utf8)
+    let zip = Process()
+    zip.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
+    zip.currentDirectoryURL = URL(fileURLWithPath: dir + "/src")
+    zip.arguments = ["-qr", dir + "/abc.body", "."]
+    try zip.run()
+    zip.waitUntilExit()
+    #expect(PackageCacheIndex.wheelKey(zipAt: dir + "/abc.body") == PackageKey(.pypi, "typing-extensions", "4.12.2"))
+    try Data([0x1f, 0x8b, 0, 0]).write(to: URL(fileURLWithPath: dir + "/page.body"))
+    #expect(PackageCacheIndex.wheelKey(zipAt: dir + "/page.body") == nil)
+}

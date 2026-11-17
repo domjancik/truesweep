@@ -66,7 +66,15 @@ if pkgMode {
     let kind = PackageCacheIndex.detect(path: tree.path, childNames: tree.dirs.map(\.name))
     guard let kind else { print("not a bun, npm or uv cache: \(tree.path)"); exit(1) }
     let t0 = Date()
-    let found = LockfileIndex.discover(roots: [NSHomeDirectory()], qos: .userInitiated)
+    // Reuse the app's saved lockfile list when present.
+    let saved = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("TrueSweep/lockfiles.txt")
+    let found: (found: [String], binary: [String])
+    if let text = try? String(contentsOf: saved, encoding: .utf8) {
+        found = (text.split(separator: "\n").map(String.init).filter { FileManager.default.fileExists(atPath: $0) }, [])
+    } else {
+        found = LockfileIndex.discover(roots: [NSHomeDirectory()], qos: .userInitiated)
+    }
     let locks = LockfileIndex(lockfiles: found.found, binary: found.binary)
     let cache = PackageCacheIndex(kind: kind, path: tree.path)
     print(String(format: "%@: %d entries · %d lockfiles (%d binary bun.lockb skipped), %d pinned versions · %.1fs",
