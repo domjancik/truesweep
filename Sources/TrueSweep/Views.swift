@@ -75,6 +75,17 @@ struct Toolbar: View {
             Button { model.scan(NSHomeDirectory()) } label: { Label("Home", systemImage: "house") }
             Button { model.scan("/System/Volumes/Data") } label: { Label("Whole Disk", systemImage: "internaldrive") }
             Button { model.choose() } label: { Label("Choose…", systemImage: "folder") }
+            Menu {
+                ForEach(model.knownCaches, id: \.self) { cache in
+                    Button("\(cache.label)  —  \((cache.path as NSString).abbreviatingWithTildeInPath)") {
+                        model.open(cache: cache)
+                    }
+                }
+            } label: {
+                Label("Caches", systemImage: "archivebox")
+            }
+            .fixedSize()
+            .disabled(model.knownCaches.isEmpty)
             if model.root != nil && !model.scanning {
                 Button { model.scan(model.rootPath) } label: { Label("Rescan", systemImage: "arrow.clockwise") }
             }

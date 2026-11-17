@@ -19,6 +19,9 @@ while let a = it.next() {
     case "--all-files": keepAbove = 0
     case "--hf": hfMode = true
     case "--pkg": pkgMode = true
+    case "--caches":
+        for c in KnownCaches.find() { print(c.label.padding(toLength: 18, withPad: " ", startingAt: 0), c.path) }
+        exit(0)
     case "--sort":
         switch it.next() {
         case "reported": sort = .reported
@@ -26,7 +29,7 @@ while let a = it.next() {
         default: sort = .reclaimable
         }
     case "-h", "--help":
-        print("usage: tsweep [path] [--depth N] [--top N] [--sort real|reported|shared] [--threads N] [--all-files] [--hf] [--pkg]")
+        print("usage: tsweep [path] [--depth N] [--top N] [--sort real|reported|shared] [--threads N] [--all-files] [--hf] [--pkg] [--caches]")
         exit(0)
     default: path = a
     }

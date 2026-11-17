@@ -55,7 +55,7 @@ Grant **Full Disk Access** to the app (or Terminal for the CLI) to read `~/Libra
 
 **Hugging Face hub** (any folder holding `models--*`): model folders show as `org/name` with the size of the blobs they use, blobs show the file name and model they belong to, and revisions show their branch or "detached". Deleting a model also deletes the blobs only it uses (including blobs shared only among several selected models) and updates `.refs` sidecars of shared ones. `tsweep <hub> --hf` prints the same as a table.
 
-**bun, npm and uv package caches**: every entry is checked against the lockfiles found under your home folder (`package-lock.json`, `pnpm-lock.yaml`, `bun.lock`, `yarn.lock`, `uv.lock`, `poetry.lock`; binary `bun.lockb` is skipped). The cache's column gets group rows on top:
+**bun, npm, uv, pnpm and pip caches**: every entry is checked against the lockfiles found under your home folder (`package-lock.json`, `pnpm-lock.yaml`, `bun.lock`, `yarn.lock`, `uv.lock`, `poetry.lock`; binary `bun.lockb` is skipped). The cache's column gets group rows on top:
 
 | Group | Meaning | Deletable |
 |---|---|---|
@@ -64,9 +64,13 @@ Grant **Full Disk Access** to the app (or Terminal for the CLI) to read `~/Libra
 | Metadata & build caches | registry metadata, sdists, git checkouts; refetched on demand | yes |
 | Pinned by lockfiles | some project would download these again | no |
 
-Sizes are clone-aware: bun and uv clone cache entries into `node_modules` and venvs, so a "needed" 7 GB can free only a few hundred MB. Trashing a group moves its entries into one `TrueSweep cleanup <time>` folder first, so the Trash gets one item. Deleting npm entries also drops their `index-v5` lines. The lockfile search takes about 30 s the first time; its result is saved in `~/Library/Caches/TrueSweep/lockfiles.txt` and refreshed in the background on later runs. `tsweep <cache> --pkg` prints the totals.
+Selecting a group row opens its entries as the next column, sorted by real size, so you can check what goes before deleting it, or delete single entries from there.
+
+Sizes are clone-aware: bun and uv clone cache entries into `node_modules` and venvs, so a "needed" 7 GB can free only a few hundred MB. Trashing a group moves its entries into one `TrueSweep cleanup <time>` folder first, so the Trash gets one item. Deleting npm entries also drops their `index-v5` lines. A pnpm v10 entry deletes its index file plus the content files no other package in the store uses; content shared between removed packages stays until `pnpm store prune`. The pnpm v11 store (SQLite index) is not read. pip wheels are named from the `.dist-info` folder inside each cached zip. The lockfile search takes about 30 s the first time; its result is saved in `~/Library/Caches/TrueSweep/lockfiles.txt` and refreshed in the background on later runs. `tsweep <cache> --pkg` prints the totals.
 
 Only lockfiles on this Mac count. A project you keep elsewhere may download "unneeded" packages again.
+
+The **Caches** toolbar menu lists the supported caches that exist on this Mac (honouring `HF_HOME`, `HF_HUB_CACHE`, `BUN_INSTALL_CACHE_DIR`, `npm_config_cache`, `UV_CACHE_DIR`, `PIP_CACHE_DIR`, `PNPM_HOME`). Picking one jumps there when the current scan covers it and scans it otherwise. `tsweep --caches` prints the same list.
 
 ## Live scanning
 

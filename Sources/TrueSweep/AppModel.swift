@@ -430,6 +430,24 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Caches TrueSweep understands that exist on this Mac, for the toolbar menu.
+    let knownCaches = KnownCaches.find()
+
+    /// Opens a cache: navigates there when the current scan already covers it, scans it otherwise.
+    func open(cache: KnownCaches.Location) {
+        let target = cache.path
+        if let root, target.hasPrefix(root.path + "/"), !scanning {
+            path = []
+            selected = [:]
+            focusKey = nil
+            openGroup = nil
+            pendingReveal = target
+            refresh()
+        } else {
+            scan(target)
+        }
+    }
+
     func choose() {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true

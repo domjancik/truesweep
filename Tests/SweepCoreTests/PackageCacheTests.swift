@@ -185,3 +185,14 @@ private func temp() throws -> String {
     try Data([0x1f, 0x8b, 0, 0]).write(to: URL(fileURLWithPath: dir + "/page.body"))
     #expect(PackageCacheIndex.wheelKey(zipAt: dir + "/page.body") == nil)
 }
+
+@Test func knownCachesHonourEnvironmentOverrides() throws {
+    let dir = try temp()
+    defer { try? FileManager.default.removeItem(atPath: dir) }
+    try FileManager.default.createDirectory(atPath: dir + "/uv-here", withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(atPath: dir + "/hf/hub", withIntermediateDirectories: true)
+    let found = KnownCaches.find(environment: ["UV_CACHE_DIR": dir + "/uv-here", "HF_HOME": dir + "/hf"])
+    #expect(found.contains(.init(label: "uv", path: dir + "/uv-here")))
+    #expect(found.contains(.init(label: "Hugging Face hub", path: dir + "/hf/hub")))
+    #expect(!found.contains { $0.path == dir + "/missing" })
+}
