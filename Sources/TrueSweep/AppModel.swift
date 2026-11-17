@@ -26,6 +26,28 @@ struct Row: Identifiable {
     var isVirtual = false
     /// npm entries whose index lines go when they are deleted.
     var cacheEntries: [CacheEntry] = []
+    /// Set on a group row; selecting it opens the group's entries as the next column.
+    var groupID: String?
+
+    /// One cache entry inside a group preview column.
+    init(entry: CacheEntry, annotation: PathAnnotation?, deletable: Bool, in dir: DirNode) {
+        item = .smallFiles(dir)
+        id = entry.path
+        name = annotation?.title ?? (entry.path as NSString).lastPathComponent
+        reported = annotation?.reported ?? entry.size ?? 0
+        real = annotation?.real ?? entry.realSize ?? entry.size ?? 0
+        scanning = false
+        isDir = false
+        hint = nil
+        icon = entry.kind == .package ? "shippingbox" : "doc.text"
+        self.deletable = deletable
+        subtitle = annotation?.subtitle
+        subtitleIsWarning = annotation?.warning ?? false
+        facts = [entry.path] + (entry.companions.isEmpty ? [] : ["+ \(entry.companions.count) content file(s)"])
+        isVirtual = true
+        extraDeletes = entry.allPaths
+        cacheEntries = [entry]
+    }
 
     /// A row standing for several cache entries, e.g. "Superseded versions (173)".
     init(group: CacheGroup, in dir: DirNode) {
@@ -45,6 +67,7 @@ struct Row: Identifiable {
         isVirtual = true
         extraDeletes = group.entries.flatMap(\.allPaths)
         cacheEntries = group.entries
+        groupID = group.id
     }
 
     init(_ item: ScanItem, annotation: PathAnnotation? = nil, badge: String? = nil) {
@@ -106,7 +129,9 @@ struct Column: Identifiable {
     let dir: DirNode
     let rows: [Row]
     let emptyNote: String?
-    var id: ObjectIdentifier { ObjectIdentifier(dir) }
+    /// Lists a cache group's entries (opened from a group row) instead of a folder.
+    var isGroupPreview = false
+    var id: String { "\(ObjectIdentifier(dir).hashValue)" + (isGroupPreview ? "-group" : "") }
 }
 
 struct DeleteOutcome {
@@ -150,12 +175,15 @@ final class AppModel: ObservableObject {
     private var indexingHubs: Set<String> = []
     private var hubIndexes: [String: HFCacheIndex] = [:]
     private var pendingReveal: String?
+    private var pendingGroup: String?
     /// Package caches (bun, npm, uv) seen in a column, their lockfile lens, and the lockfiles.
     private var cacheIndexes: [String: PackageCacheIndex] = [:]
     private var cacheLenses: [String: PackageCacheIndex.Lens] = [:]
     private var indexingCaches: Set<String> = []
     private var locks: LockfileIndex?
     private var locksLoading = false
+    /// Group whose entries are shown as the last column: cache root path and group id.
+    private var openGroup: (cache: String, group: String)?
 
     init() {
         refreshFreeSpace()
@@ -163,10 +191,15 @@ final class AppModel: ObservableObject {
         // `TrueSweep <folder>` (or `open TrueSweep.app --args <folder>`) starts scanning right away.
         // `--reveal <path>` opens columns down to a folder below the scan root once they exist.
         let args = Array(CommandLine.arguments.dropFirst())
+        // `--open-group <id>` (superseded, unreferenced, regenerable, needed) opens that group's preview.
         if let i = args.firstIndex(of: "--reveal"), i + 1 < args.count {
             pendingReveal = args[i + 1]
         }
-        if let start = args.enumerated().first(where: { i, a in !a.hasPrefix("-") && (i == 0 || args[i - 1] != "--reveal") })?.element {
+        if let i = args.firstIndex(of: "--open-group"), i + 1 < args.count {
+            pendingGroup = args[i + 1]
+        }
+        let valueFlags: Set<String> = ["--reveal", "--open-group"]
+        if let start = args.enumerated().first(where: { i, a in !a.hasPrefix("-") && (i == 0 || !valueFlags.contains(args[i - 1])) })?.element {
             DispatchQueue.main.async { self.scan(start) }
         }
     }
@@ -182,6 +215,7 @@ final class AppModel: ObservableObject {
         let dirs = [root] + path
         let sort = self.sort
         let key = focusKey
+        let openGroupNow = openGroup
         var scopes: [String: Scope] = [:]
         for (hub, notes) in hubAnnotations { scopes[hub] = Scope(notes: notes, groups: [], badge: "🤗") }
         for (cache, lens) in cacheLenses {
@@ -195,12 +229,19 @@ final class AppModel: ObservableObject {
             let caches = dirs.compactMap { d in
                 PackageCacheIndex.detect(path: d.path, childNames: d.dirs.map(\.name)).map { (d.path, $0) }
             }
-            let cols = dirs.map { d in
+            var cols = dirs.map { d in
                 Column(
                     dir: d, rows: Self.rows(of: d, sort: sort, scopes: scopes),
                     emptyNote: d.readError != 0
                         ? "Not readable (\(String(cString: strerror(d.readError))))"
                         : (d.isScanning ? "Scanning…" : "Empty"))
+            }
+            if let open = openGroupNow, dirs.last?.path == open.cache,
+               let scope = scopes[open.cache], let group = scope.groups.first(where: { $0.id == open.group }) {
+                let rows = group.entries
+                    .map { Row(entry: $0, annotation: scope.notes[$0.path], deletable: group.deletable, in: dirs.last!) }
+                    .sorted { ($0.real, $0.reported) > ($1.real, $1.reported) }
+                cols.append(Column(dir: dirs.last!, rows: rows, emptyNote: "Empty", isGroupPreview: true))
             }
             var focused = [Row(.dir(root))]
             if let key, key.column < cols.count {
@@ -219,6 +260,12 @@ final class AppModel: ObservableObject {
 
     /// Opens the next column toward `pendingReveal`, one level per refresh.
     private func advanceReveal() {
+        if pendingReveal == nil, let group = pendingGroup, let i = columns.lastIndex(where: { !$0.isGroupPreview }),
+           let row = columns[i].rows.first(where: { $0.groupID == group }) {
+            pendingGroup = nil
+            select(column: i, rowIDs: [row.id])
+            return
+        }
         guard let target = pendingReveal, let last = columns.last else { return }
         let base = last.dir.path
         guard target != base else {
@@ -399,6 +446,7 @@ final class AppModel: ObservableObject {
         path = []
         selected = [:]
         focusKey = nil
+        openGroup = nil
         hubAnnotations = [:]
         hubIndexes = [:]
         cacheIndexes = [:]
@@ -448,8 +496,16 @@ final class AppModel: ObservableObject {
         guard !rows.isEmpty else { return }
         selected = selected.filter { $0.key < column }
         selected[column] = rowIDs
-        path = Array(path.prefix(column))
-        if rows.count == 1, case .dir(let d) = rows[0].item { path.append(d) }
+        // Picking entries inside a group preview leaves the columns as they are.
+        if !columns[column].isGroupPreview {
+            path = Array(path.prefix(column))
+            openGroup = nil
+            if rows.count == 1, !rows[0].isVirtual, case .dir(let d) = rows[0].item {
+                path.append(d)
+            } else if rows.count == 1, let group = rows[0].groupID {
+                openGroup = (columns[column].dir.path, group)
+            }
+        }
         focusKey = (column, rowIDs)
         refresh()
     }
@@ -537,6 +593,14 @@ final class AppModel: ObservableObject {
 
     /// Deleted rows all came from `column`; drop everything right of it and refocus its folder.
     private func afterDelete(inColumn column: Int) {
+        if column < columns.count, columns[column].isGroupPreview, let open = openGroup {
+            // Entries deleted from a preview: keep it open and focus its group row again.
+            selected[column] = nil
+            focusKey = (column - 1, ["\u{1}group-" + open.group])
+            refresh()
+            return
+        }
+        openGroup = nil
         path = Array(path.prefix(column))
         selected = selected.filter { $0.key < column }
         focusKey = column == 0 ? nil : (column - 1, [path[column - 1].name + "/"])

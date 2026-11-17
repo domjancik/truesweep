@@ -421,7 +421,8 @@ extension PackageCacheIndex {
             b.real += real
             buckets[bucket] = b
             let title = e.key.map { "\($0.name) \($0.version)" } ?? (e.path as NSString).lastPathComponent
-            lens.annotations[e.path] = PathAnnotation(title: title, subtitle: subtitle, warning: bucket == "needed")
+            lens.annotations[e.path] = PathAnnotation(
+                title: title, subtitle: subtitle, reported: reported, real: real, warning: bucket == "needed")
         }
 
         let order: [(String, String, String, Bool)] = [
