@@ -20,5 +20,13 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
-codesign --force --sign - "$APP"
+# A stable identity keeps macOS privacy grants across rebuilds; see make-signing-cert.sh.
+KC="$HOME/Library/Keychains/truesweep-signing.keychain-db"
+if [ -f "$KC" ]; then
+    security unlock-keychain -p "" "$KC"
+    codesign --force --keychain "$KC" --sign "TrueSweep Local Signing" "$APP"
+else
+    echo "warning: ad-hoc signing; run scripts/make-signing-cert.sh so permissions survive rebuilds" >&2
+    codesign --force --sign - "$APP"
+fi
 echo "Built $(pwd)/$APP"

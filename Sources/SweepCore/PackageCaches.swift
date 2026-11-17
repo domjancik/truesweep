@@ -64,12 +64,12 @@ public final class PackageCacheIndex: @unchecked Sendable {
         let names = Set(childNames)
         if path.hasSuffix("/.bun/install/cache") { return .bun }
         if names.contains("index-v5") && names.contains("content-v2") { return .npm }
-        if names.contains("archive-v0") && names.contains { $0.hasPrefix("sdists-v") || $0.hasPrefix("wheels-v") } {
+        if names.contains("archive-v0") && names.contains(where: { $0.hasPrefix("sdists-v") || $0.hasPrefix("wheels-v") }) {
             return .uv
         }
         // A versioned store folder (v10) with JSON package indexes.
         if names.isSuperset(of: ["files", "index"]) && path.contains("pnpm") { return .pnpm }
-        if path.hasSuffix("/pnpm") && names.contains { $0.hasPrefix("metadata") } { return .pnpmMetadata }
+        if path.hasSuffix("/pnpm") && names.contains(where: { $0.hasPrefix("metadata") }) { return .pnpmMetadata }
         if names.contains("http-v2") || (names.contains("http") && names.contains("wheels")) { return .pip }
         return nil
     }
