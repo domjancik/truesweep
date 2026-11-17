@@ -1,0 +1,242 @@
+import Foundation
+
+public enum EntryKind: UInt8, Sendable {
+    case file, symlink, other
+}
+
+/// One non-directory entry. Kept as a struct so millions of them stay cheap.
+public struct FileEntry: Sendable {
+    public var name: String
+    public var kind: EntryKind
+    /// Logical length (what Finder "Size" shows).
+    public var logicalSize: Int64
+    /// Allocated bytes for this path. Naive tools sum this per path.
+    public var allocSize: Int64
+    /// APFS: bytes not trapped in a clone or snapshot, i.e. freed immediately on delete.
+    /// -1 when the volume does not report it.
+    public var privateSize: Int64
+    public var fileID: UInt64
+    public var linkCount: UInt32
+    public var cloneID: UInt64
+    public var cloneRefCount: UInt32
+    public var extFlags: UInt64
+
+    /// Filled by `Aggregator`: bytes freed by deleting only this path.
+    public var reclaimable: Int64 = 0
+    /// Filled by `Aggregator`: hard links to this inode that live outside the scanned tree.
+    public var linksOutsideScan: UInt32 = 0
+
+    public var mayShareBlocks: Bool { extFlags & 0x1 != 0 }
+    public var isHardLinked: Bool { kind == .file && linkCount > 1 }
+    /// Pure clone sharing its whole data stream with other files.
+    public var isCloneGroupMember: Bool { kind == .file && mayShareBlocks && cloneRefCount > 1 && cloneID != 0 }
+    /// Bytes this path shares with clones or snapshots.
+    public var sharedBytes: Int64 { privateSize >= 0 ? max(0, allocSize - privateSize) : 0 }
+    /// What deleting the inode frees when nothing else references it.
+    public var exclusiveBytes: Int64 { privateSize >= 0 ? min(privateSize, allocSize) : allocSize }
+}
+
+/// Files below the scanner's keep threshold, folded into one total per directory.
+public struct SmallFiles: Sendable {
+    public var count = 0
+    /// Of `count`, files that are hard-linked or APFS clones.
+    public var sharedCount = 0
+    public var allocSize: Int64 = 0
+    public var logicalSize: Int64 = 0
+    /// Bytes these files free on their own (shared data is credited via `GroupTable`).
+    public var exclusive: Int64 = 0
+}
+
+public final class DirNode: @unchecked Sendable {
+    public let name: String
+    /// The tree owns children strongly and callers keep the root alive, so the back pointer
+    /// skips the per-object side table a `weak` reference would allocate.
+    public private(set) unowned(unsafe) var parent: DirNode?
+    public let depth: Int
+
+    public internal(set) var dirs: [DirNode] = []
+    public internal(set) var files: [FileEntry] = []
+    public internal(set) var small = SmallFiles()
+    /// errno when the directory could not be read, 0 otherwise.
+    public internal(set) var readError: Int32 = 0
+    /// Set when the directory sits on another volume and was not descended into.
+    public internal(set) var isMountPoint = false
+
+    // Totals for this subtree, filled by `Aggregator`.
+    /// Sum of allocated bytes over every path below, counting each hard link and clone in full.
+    public internal(set) var reportedSize: Int64 = 0
+    /// Bytes the volume gets back when this whole directory is deleted.
+    public internal(set) var reclaimableSize: Int64 = 0
+    public internal(set) var logicalSize: Int64 = 0
+    public internal(set) var itemCount: Int = 0
+    /// Reported bytes held by hard links whose other links are outside this directory.
+    public internal(set) var hardLinkSharedSize: Int64 = 0
+    /// Reported bytes shared with clones/snapshots outside this directory.
+    public internal(set) var cloneSharedSize: Int64 = 0
+
+    /// Folders below (and including) this one not read yet. 0 once this subtree is fully scanned.
+    public internal(set) var pendingDirs = 0
+    public var isScanning: Bool { pendingDirs > 0 }
+
+    // This directory's own entries, before roll-up.
+    var ownReported: Int64 = 0
+    var ownLogical: Int64 = 0
+    var ownItems = 0
+    /// Freed bytes credited here: own unshared files plus shared groups whose every member is below.
+    var ownCredit: Int64 = 0
+    var ownHardLinkAlloc: Int64 = 0
+    var hardLinkCredit: Int64 = 0
+    /// Only set on the root while hard-link/clone groups are still unresolved.
+    var groups: GroupTable?
+
+    public init(name: String, parent: DirNode?) {
+        self.name = name
+        self.parent = parent
+        self.depth = (parent?.depth ?? -1) + 1
+    }
+
+    public var path: String {
+        guard let parent else { return name }
+        let base = parent.path
+        return base.hasSuffix("/") ? base + name : base + "/" + name
+    }
+
+    public var sharedSize: Int64 { max(0, reportedSize - reclaimableSize) }
+
+    /// Known regenerable folders worth a badge.
+    public var cleanupHint: String? {
+        switch name {
+        case "node_modules": return "deps"
+        case ".pnpm-store", ".bun", ".yarn", ".npm": return "pkg cache"
+        case ".next", ".nuxt", ".turbo", ".parcel-cache", ".svelte-kit", ".vite": return "build cache"
+        case "DerivedData", ".gradle", "Pods", "target", "__pycache__", ".venv", "venv", ".tox", ".mypy_cache", ".pytest_cache":
+            return "build"
+        default: return nil
+        }
+    }
+
+    func detachChild(_ child: DirNode) {
+        dirs.removeAll { $0 === child }
+    }
+
+    func removeFile(named name: String) {
+        guard let i = files.firstIndex(where: { $0.name == name }) else { return }
+        let f = files.remove(at: i)
+        ownReported -= f.allocSize
+        ownLogical -= f.logicalSize
+        ownItems -= 1
+        ownCredit -= f.reclaimable
+        if f.isHardLinked { ownHardLinkAlloc -= f.allocSize }
+    }
+}
+
+public enum ScanItem {
+    case dir(DirNode)
+    case file(FileEntry, parent: DirNode)
+    /// Every file in the directory below the keep threshold, shown as one row.
+    case smallFiles(DirNode)
+
+    public var name: String {
+        switch self {
+        case .dir(let d): return d.name
+        case .file(let f, _): return f.name
+        case .smallFiles(let d): return "\(d.smallFileCount.formatted()) small files"
+        }
+    }
+    public var reported: Int64 {
+        switch self {
+        case .dir(let d): return d.reportedSize
+        case .file(let f, _): return f.allocSize
+        case .smallFiles(let d): return d.smallFilesReported
+        }
+    }
+    public var reclaimable: Int64 {
+        switch self {
+        case .dir(let d): return d.reclaimableSize
+        case .file(let f, _): return f.reclaimable
+        case .smallFiles(let d): return d.small.exclusive
+        }
+    }
+    public var path: String {
+        switch self {
+        case .dir(let d), .smallFiles(let d): return d.path
+        case .file(let f, let p): return (p.path as NSString).appendingPathComponent(f.name)
+        }
+    }
+    public var isDeletable: Bool {
+        switch self {
+        case .dir(let d): return d.parent != nil
+        case .file: return true
+        case .smallFiles: return false
+        }
+    }
+}
+
+extension DirNode {
+    public var smallFileCount: Int { small.count }
+    public var sharedSmallFileCount: Int { small.sharedCount }
+    public var smallFilesReported: Int64 { small.allocSize }
+}
+
+extension DirNode {
+    /// Finds the entry at an absolute path below this root. Small files folded into a
+    /// directory's totals have no entry and return nil.
+    public func item(atPath target: String) -> ScanItem? {
+        let base = path
+        guard target.hasPrefix(base + "/") else { return nil }
+        let parts = target.dropFirst(base.count + 1).split(separator: "/").map(String.init)
+        var d = self
+        for (i, part) in parts.enumerated() {
+            if let next = d.dirs.first(where: { $0.name == part }) {
+                if i == parts.count - 1 { return .dir(next) }
+                d = next
+            } else if i == parts.count - 1, let f = d.files.first(where: { $0.name == part }) {
+                return .file(f, parent: d)
+            } else {
+                return nil
+            }
+        }
+        return nil
+    }
+
+    /// Folders below that look like Hugging Face hub caches.
+    public func huggingFaceHubs() -> [DirNode] {
+        var out: [DirNode] = []
+        var stack = [self]
+        while let d = stack.popLast() {
+            if d.dirs.contains(where: { $0.name.hasPrefix("models--") || $0.name.hasPrefix("datasets--") || $0.name.hasPrefix("spaces--") }) {
+                out.append(d)
+            } else {
+                stack.append(contentsOf: d.dirs)
+            }
+        }
+        return out
+    }
+}
+
+/// How a path inside a recognised cache (Hugging Face, bun, npm, uv) is shown and deleted.
+public struct PathAnnotation: Sendable {
+    public var title: String
+    public var subtitle: String
+    /// Replaces the tree's sizes, e.g. a model folder that only holds symlinks.
+    public var reported: Int64?
+    public var real: Int64?
+    /// Files outside the item to delete with it.
+    public var extraDeletes: [String] = []
+    /// Bookkeeping files to rewrite after the delete: file → newline-separated line prefixes to drop.
+    public var refsCleanup: [String: String] = [:]
+    public var warning = false
+    /// Short tag next to the name; the app picks one per cache kind when nil.
+    public var badge: String?
+
+    public init(title: String, subtitle: String, reported: Int64? = nil, real: Int64? = nil,
+                extraDeletes: [String] = [], refsCleanup: [String: String] = [:], warning: Bool = false) {
+        self.title = title
+        self.subtitle = subtitle
+        self.reported = reported
+        self.real = real
+        self.extraDeletes = extraDeletes
+        self.refsCleanup = refsCleanup
+        self.warning = warning
+    }
+}

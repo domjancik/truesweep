@@ -1,0 +1,4 @@
+.build/
+TrueSweep.app/
+.swiftpm/
+.DS_Store

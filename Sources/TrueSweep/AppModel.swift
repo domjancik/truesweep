@@ -1,0 +1,617 @@
+import AppKit
+import Foundation
+import SweepCore
+
+/// Values copied out of the tree under the scanner lock, so views never read a tree
+/// that workers are still growing.
+struct Row: Identifiable {
+    let id: String
+    let item: ScanItem
+    var name: String
+    var reported: Int64
+    var real: Int64
+    let scanning: Bool
+    let isDir: Bool
+    var hint: String?
+    let icon: String
+    var facts: [String]
+    let deletable: Bool
+    /// Second line under the name (Hugging Face labels).
+    var subtitle: String?
+    var subtitleIsWarning = false
+    /// Files outside the item to delete with it, e.g. a model's blobs in the shared store.
+    var extraDeletes: [String] = []
+    var refsCleanup: [String: String] = [:]
+    /// A group of cache entries with no folder of its own; deleting it deletes only `extraDeletes`.
+    var isVirtual = false
+    /// npm entries whose index lines go when they are deleted.
+    var cacheEntries: [CacheEntry] = []
+
+    /// A row standing for several cache entries, e.g. "Superseded versions (173)".
+    init(group: CacheGroup, in dir: DirNode) {
+        item = .smallFiles(dir)
+        id = "\u{1}group-" + group.id
+        name = group.title
+        reported = group.reported
+        real = group.real
+        scanning = false
+        isDir = false
+        hint = nil
+        icon = group.deletable ? "tray.full" : "pin"
+        deletable = group.deletable
+        subtitle = group.subtitle
+        subtitleIsWarning = !group.deletable
+        facts = ["\(group.entries.count.formatted()) cache entries", group.subtitle]
+        isVirtual = true
+        extraDeletes = group.entries.flatMap(\.allPaths)
+        cacheEntries = group.entries
+    }
+
+    init(_ item: ScanItem, annotation: PathAnnotation? = nil, badge: String? = nil) {
+        self.item = item
+        name = item.name
+        reported = item.reported
+        real = item.reclaimable
+        deletable = item.isDeletable
+        switch item {
+        case .dir(let d):
+            id = d.name + "/"
+            scanning = d.isScanning
+            isDir = true
+            hint = d.cleanupHint
+            icon = d.isMountPoint ? "externaldrive" : (d.readError != 0 ? "lock.fill" : "folder.fill")
+            var lines = ["\(d.itemCount.formatted()) items"]
+            if d.readError != 0 { lines.append("not readable: \(String(cString: strerror(d.readError)))") }
+            if d.isMountPoint { lines.append("another volume, not scanned") }
+            if !d.isScanning {
+                lines.append("hard-link shared \(ByteFormat.string(d.hardLinkSharedSize))")
+                lines.append("clone/snapshot shared \(ByteFormat.string(d.cloneSharedSize))")
+            }
+            facts = lines
+        case .file(let f, _):
+            id = f.name
+            scanning = false
+            isDir = false
+            hint = nil
+            if f.kind == .symlink { icon = "arrow.turn.up.right" }
+            else if f.isHardLinked { icon = "link" }
+            else if f.mayShareBlocks && f.sharedBytes > 0 { icon = "square.on.square" }
+            else { icon = "doc" }
+            facts = FileFacts(file: f).lines
+        case .smallFiles(let d):
+            id = "\u{0}small"
+            scanning = false
+            isDir = false
+            hint = nil
+            icon = "doc.on.doc"
+            facts = [smallFilesNote(d)]
+        }
+        if let a = annotation { apply(a, badge: badge) }
+    }
+
+    private mutating func apply(_ a: PathAnnotation, badge: String?) {
+        if a.title != name { facts.insert("on disk: \(name)", at: 0) }
+        name = a.title
+        subtitle = a.subtitle
+        subtitleIsWarning = a.warning
+        if let r = a.reported { reported = r }
+        if let r = a.real { real = r }
+        extraDeletes = a.extraDeletes
+        refsCleanup = a.refsCleanup
+        hint = a.badge ?? badge ?? hint
+    }
+}
+
+struct Column: Identifiable {
+    let dir: DirNode
+    let rows: [Row]
+    let emptyNote: String?
+    var id: ObjectIdentifier { ObjectIdentifier(dir) }
+}
+
+struct DeleteOutcome {
+    let name: String
+    let expected: Int64
+    let freeBefore: Int64
+    let freeAfter: Int64
+    let trashed: Bool
+    let failures: [String]
+}
+
+@MainActor
+final class AppModel: ObservableObject {
+    @Published var root: DirNode?
+    @Published var rootPath: String = NSHomeDirectory()
+    @Published var progress: ScanProgress?
+    @Published var scanning = false
+    @Published var sort: SortKey = .reclaimable { didSet { refresh() } }
+    /// Directories opened as columns, starting below root.
+    @Published var path: [DirNode] = []
+    /// Highlighted row per column index.
+    @Published var selected: [Int: Set<String>] = [:]
+    /// Rows shown in the detail bar, all from one column; the root when nothing is selected.
+    @Published var focus: [Row] = []
+    @Published var columns: [Column] = []
+    @Published var freeSpace: Int64 = 0
+    @Published var lastDelete: DeleteOutcome?
+    @Published var snapshotCount = 0
+    @Published var busyMessage: String?
+    @Published var errorMessage: String?
+    @Published var confirmTrash = false
+    @Published var confirmPermanent = false
+    /// Lockfile search progress, shown in the toolbar.
+    @Published var packageStatus: String?
+
+    private var scanner: DiskScanner?
+    private var timer: Timer?
+    private var focusKey: (column: Int, ids: Set<String>)?
+    /// Hugging Face caches found in the scanned tree, keyed by hub path.
+    private var hubAnnotations: [String: [String: HFCacheIndex.Annotation]] = [:]
+    private var indexingHubs: Set<String> = []
+    private var hubIndexes: [String: HFCacheIndex] = [:]
+    private var pendingReveal: String?
+    /// Package caches (bun, npm, uv) seen in a column, their lockfile lens, and the lockfiles.
+    private var cacheIndexes: [String: PackageCacheIndex] = [:]
+    private var cacheLenses: [String: PackageCacheIndex.Lens] = [:]
+    private var indexingCaches: Set<String> = []
+    private var locks: LockfileIndex?
+    private var locksLoading = false
+
+    init() {
+        refreshFreeSpace()
+        checkSnapshots()
+        // `TrueSweep <folder>` (or `open TrueSweep.app --args <folder>`) starts scanning right away.
+        // `--reveal <path>` opens columns down to a folder below the scan root once they exist.
+        let args = Array(CommandLine.arguments.dropFirst())
+        if let i = args.firstIndex(of: "--reveal"), i + 1 < args.count {
+            pendingReveal = args[i + 1]
+        }
+        if let start = args.enumerated().first(where: { i, a in !a.hasPrefix("-") && (i == 0 || args[i - 1] != "--reveal") })?.element {
+            DispatchQueue.main.async { self.scan(start) }
+        }
+    }
+
+    /// Re-reads the visible columns from the tree. Runs on every tick while scanning, so
+    /// sizes grow and rows re-sort live.
+    func refresh() {
+        guard let root else {
+            columns = []
+            focus = []
+            return
+        }
+        let dirs = [root] + path
+        let sort = self.sort
+        let key = focusKey
+        var scopes: [String: Scope] = [:]
+        for (hub, notes) in hubAnnotations { scopes[hub] = Scope(notes: notes, groups: [], badge: "🤗") }
+        for (cache, lens) in cacheLenses {
+            scopes[cache] = Scope(notes: lens.annotations, groups: lens.groups, badge: cacheIndexes[cache]?.kind.badge)
+        }
+        let build = { () -> ([Column], [Row], [String], [(String, PackageCacheIndex.Kind)]) in
+            // A visible folder holding `models--*` folders is a hub; index it even mid-scan.
+            let hubCandidates = dirs.filter { d in
+                d.dirs.contains { $0.name.hasPrefix("models--") || $0.name.hasPrefix("datasets--") || $0.name.hasPrefix("spaces--") }
+            }.map(\.path)
+            let caches = dirs.compactMap { d in
+                PackageCacheIndex.detect(path: d.path, childNames: d.dirs.map(\.name)).map { (d.path, $0) }
+            }
+            let cols = dirs.map { d in
+                Column(
+                    dir: d, rows: Self.rows(of: d, sort: sort, scopes: scopes),
+                    emptyNote: d.readError != 0
+                        ? "Not readable (\(String(cString: strerror(d.readError))))"
+                        : (d.isScanning ? "Scanning…" : "Empty"))
+            }
+            var focused = [Row(.dir(root))]
+            if let key, key.column < cols.count {
+                let rows = cols[key.column].rows.filter { key.ids.contains($0.id) }
+                if !rows.isEmpty { focused = rows }
+            }
+            return (cols, focused, hubCandidates, caches)
+        }
+        let (cols, focused, hubCandidates, caches) = scanner?.withLock(build) ?? build()
+        columns = cols
+        focus = focused
+        for hub in hubCandidates { indexHub(hub) }
+        for (path, kind) in caches { indexCache(path, kind: kind) }
+        advanceReveal()
+    }
+
+    /// Opens the next column toward `pendingReveal`, one level per refresh.
+    private func advanceReveal() {
+        guard let target = pendingReveal, let last = columns.last else { return }
+        let base = last.dir.path
+        guard target != base else {
+            pendingReveal = nil
+            return
+        }
+        guard target.hasPrefix(base + "/") else { return }
+        let next = String(target.dropFirst(base.count + 1).split(separator: "/")[0]) + "/"
+        if last.rows.contains(where: { $0.id == next }) {
+            select(column: columns.count - 1, rowIDs: [next])
+        }
+    }
+
+    /// Labels for one recognised cache: per-path annotations plus group rows for its root.
+    struct Scope {
+        let notes: [String: PathAnnotation]
+        let groups: [CacheGroup]
+        let badge: String?
+    }
+
+    /// Builds a column's rows, relabelling anything inside a recognised cache.
+    private nonisolated static func rows(of dir: DirNode, sort: SortKey, scopes: [String: Scope]) -> [Row] {
+        let items = dir.items(sortedBy: sort)
+        guard !scopes.isEmpty else { return items.map { Row($0) } }
+        let base = dir.path
+        // Only columns at, inside, or directly above a cache need per-row paths.
+        guard let (scopeRoot, scope) = scopes.first(where: { root, _ in
+            base == root || base.hasPrefix(root + "/") || (root as NSString).deletingLastPathComponent == base
+        }) else { return items.map { Row($0) } }
+        var rows = items.map {
+            Row($0, annotation: scope.notes[(base as NSString).appendingPathComponent($0.name)], badge: scope.badge)
+        }
+        // Group rows ("Superseded versions …") stay on top of the cache's own column.
+        let groups = base == scopeRoot ? scope.groups.map { Row(group: $0, in: dir) } : []
+        switch sort {
+        case .reclaimable: rows.sort { ($0.real, $0.reported) > ($1.real, $1.reported) }
+        case .reported: rows.sort { $0.reported > $1.reported }
+        case .shared: rows.sort { ($0.reported - $0.real) > ($1.reported - $1.real) }
+        case .name: break
+        }
+        return groups + rows
+    }
+
+    /// Reads a Hugging Face cache off the main thread, then relabels its rows. The index reads
+    /// the cache from disk, so it does not wait for the scan to reach it.
+    private func indexHub(_ path: String, force: Bool = false) {
+        guard force || (hubAnnotations[path] == nil && !indexingHubs.contains(path)),
+              !indexingHubs.contains(path) else { return }
+        indexingHubs.insert(path)
+        let root = self.root
+        Task.detached {
+            let index = HFCacheIndex(hubPath: path)
+            let notes = index.annotations()
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.indexingHubs.remove(path)
+                guard self.root === root else { return }
+                // Keyed by the path the tree uses; the index may have resolved it further.
+                self.hubAnnotations[path] = path == index.hubPath ? notes : Self.rekey(notes, from: index.hubPath, to: path)
+                self.hubIndexes[path] = index
+                self.refresh()
+            }
+        }
+    }
+
+    private nonisolated static func rekey(
+        _ notes: [String: PathAnnotation], from: String, to: String
+    ) -> [String: PathAnnotation] {
+        Dictionary(uniqueKeysWithValues: notes.map { k, v in
+            (k.hasPrefix(from) ? to + k.dropFirst(from.count) : k, v)
+        })
+    }
+
+    /// Reads a bun, npm or uv cache off the main thread and checks it against lockfiles.
+    private func indexCache(_ path: String, kind: PackageCacheIndex.Kind, force: Bool = false) {
+        loadLockfiles()
+        guard force || cacheIndexes[path] == nil, !indexingCaches.contains(path) else { return }
+        indexingCaches.insert(path)
+        let root = self.root
+        Task.detached {
+            let index = PackageCacheIndex(kind: kind, path: path)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.indexingCaches.remove(path)
+                guard self.root === root else { return }
+                self.cacheIndexes[path] = index
+                self.rebuildLens(path)
+            }
+        }
+    }
+
+    /// Sizes come from the tree, so APFS clones shared with node_modules or venvs count as shared.
+    private func rebuildLens(_ path: String) {
+        guard let index = cacheIndexes[path], let locks, let root else { return }
+        let build = {
+            index.lens(locks: locks) { e in
+                if let s = e.size { return (s, e.realSize ?? s) }
+                guard let item = root.item(atPath: e.path) else { return (0, 0) }
+                return (item.reported, item.reclaimable)
+            }
+        }
+        cacheLenses[path] = scanner?.withLock(build) ?? build()
+        refresh()
+    }
+
+    private nonisolated static var lockfileListURL: URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("TrueSweep/lockfiles.txt")
+    }
+
+    /// Finds and parses every lockfile under home once per session. A list saved by the last
+    /// run is used straight away while a fresh search runs.
+    private func loadLockfiles() {
+        guard !locksLoading, locks == nil else { return }
+        locksLoading = true
+        let saved = (try? String(contentsOf: Self.lockfileListURL, encoding: .utf8))?
+            .split(separator: "\n").map(String.init).filter { FileManager.default.fileExists(atPath: $0) }
+        if let saved, !saved.isEmpty {
+            packageStatus = "Reading \(saved.count.formatted()) lockfiles from the last search…"
+            Task.detached {
+                let index = LockfileIndex(lockfiles: saved)
+                await MainActor.run { [weak self] in self?.adoptLocks(index) }
+            }
+        }
+        if saved?.isEmpty ?? true { packageStatus = "Finding lockfiles in your home folder…" }
+        Task.detached(priority: .userInitiated) {
+            let found = LockfileIndex.discover(roots: [NSHomeDirectory()], qos: .userInitiated)
+            try? FileManager.default.createDirectory(
+                at: Self.lockfileListURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? found.found.joined(separator: "\n").write(to: Self.lockfileListURL, atomically: true, encoding: .utf8)
+            guard Set(found.found) != Set(saved ?? []) else {
+                await MainActor.run { [weak self] in
+                    if self?.locks != nil { self?.packageStatus = nil }
+                }
+                return
+            }
+            await MainActor.run { [weak self] in
+                self?.packageStatus = "Reading \(found.found.count.formatted()) lockfiles…"
+            }
+            let index = LockfileIndex(lockfiles: found.found, binary: found.binary)
+            await MainActor.run { [weak self] in
+                self?.adoptLocks(index)
+                self?.packageStatus = nil
+            }
+        }
+    }
+
+    private func adoptLocks(_ index: LockfileIndex) {
+        locks = index
+        if packageStatus?.hasPrefix("Reading") == true && packageStatus?.contains("last search") == true {
+            packageStatus = "Checking for new lockfiles…"
+        }
+        for path in cacheIndexes.keys { rebuildLens(path) }
+    }
+
+    /// The scan may start inside a hub (e.g. on one model folder); look above the root too.
+    private func indexHubsAboveRoot() {
+        var up = (rootPath as NSString).deletingLastPathComponent
+        while up != "/" && !up.isEmpty {
+            if HFCacheIndex.isHub(up) { indexHub(up) }
+            up = (up as NSString).deletingLastPathComponent
+        }
+    }
+
+    func choose() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.directoryURL = URL(fileURLWithPath: rootPath)
+        if panel.runModal() == .OK, let url = panel.url {
+            scan(url.path)
+        }
+    }
+
+    func scan(_ target: String) {
+        cancel()
+        rootPath = target
+        path = []
+        selected = [:]
+        focusKey = nil
+        hubAnnotations = [:]
+        hubIndexes = [:]
+        cacheIndexes = [:]
+        cacheLenses = [:]
+        scanning = true
+        let s = DiskScanner(rootPath: target)
+        scanner = s
+        // Browsable from the first tick, like OmniDiskSweeper: sizes fill in as folders finish.
+        root = s.root
+        refresh()
+        indexHubsAboveRoot()
+        timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.scanner === s, self.scanning else { return }
+                self.progress = s.snapshot()
+                self.refresh()
+            }
+        }
+        Task.detached(priority: .userInitiated) {
+            s.run()
+            // Hard-link and clone credits are only known once every folder has been seen.
+            if !s.isCancelled { s.withLock { Aggregator.compute(s.root) } }
+            await MainActor.run { [weak self] in
+                guard let self, self.scanner === s else { return }
+                self.timer?.invalidate()
+                self.progress = s.snapshot()
+                self.scanning = false
+                self.refresh()
+                self.refreshFreeSpace()
+                // Entry sizes were partial while the scan ran.
+                for path in self.cacheIndexes.keys { self.rebuildLens(path) }
+            }
+        }
+    }
+
+    func cancel() {
+        scanner?.cancel()
+        timer?.invalidate()
+        scanning = false
+    }
+
+    /// One row opens its folder as the next column; several rows (⌘/⇧-click) stay in this
+    /// column and are acted on together.
+    func select(column: Int, rowIDs: Set<String>) {
+        guard column < columns.count, !rowIDs.isEmpty else { return }
+        let rows = columns[column].rows.filter { rowIDs.contains($0.id) }
+        guard !rows.isEmpty else { return }
+        selected = selected.filter { $0.key < column }
+        selected[column] = rowIDs
+        path = Array(path.prefix(column))
+        if rows.count == 1, case .dir(let d) = rows[0].item { path.append(d) }
+        focusKey = (column, rowIDs)
+        refresh()
+    }
+
+    func reveal(_ items: [ScanItem]) {
+        NSWorkspace.shared.activateFileViewerSelecting(items.map { URL(fileURLWithPath: $0.path) })
+    }
+
+    func delete(_ rows: [Row], permanently: Bool) {
+        guard let root, let column = focusKey?.column else { return }
+        let rows = rows.filter(\.deletable)
+        // Group rows have no folder of their own; only their entries are deleted.
+        let items = rows.filter { !$0.isVirtual }.map(\.item)
+        let cacheEntries = rows.flatMap(\.cacheEntries)
+        guard !rows.isEmpty else { return }
+        let expected = rows.reduce(0) { $0 + $1.real }
+        var extras = rows.flatMap(\.extraDeletes)
+        var refsCleanup = rows.reduce(into: [String: String]()) { $0.merge($1.refsCleanup) { a, b in a + "\n" + b } }
+        // Several models from one cache: plan them together so blobs only they share go too.
+        for index in hubIndexes.values {
+            let repos = items.compactMap { index.repo(atPath: $0.path) }
+            guard repos.count > 1 else { continue }
+            let repoPaths = Set(repos.map(\.path))
+            let own = rows.filter { repoPaths.contains($0.item.path) }
+            let joint = index.plan(for: repos)
+            extras.removeAll { path in own.contains { $0.extraDeletes.contains(path) } }
+            for r in own { for k in r.refsCleanup.keys { refsCleanup[k] = nil } }
+            extras += joint.extraDeletes
+            refsCleanup.merge(joint.refsCleanup) { _, b in b }
+        }
+        extras = Array(Set(extras)).sorted()
+        let label = rows.count == 1 ? rows[0].name : "\(rows.count) items"
+        let before = currentFreeSpace()
+        busyMessage = permanently ? "Deleting \(label)…" : "Moving \(label) to Trash…"
+        let targets = items.map { ($0, URL(fileURLWithPath: $0.path)) }
+        Task.detached {
+            var done: [Int] = []
+            var failures: [String] = []
+            for (i, (item, url)) in targets.enumerated() {
+                do {
+                    if permanently {
+                        try FileManager.default.removeItem(at: url)
+                    } else {
+                        try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+                    }
+                    done.append(i)
+                } catch {
+                    failures.append("\(item.name): \(error.localizedDescription)")
+                }
+            }
+            // Blobs that belonged only to the deleted models, or a group's cache entries;
+            // skipped if a selected folder itself failed.
+            var removedExtras: [String] = []
+            if failures.isEmpty {
+                let (ok, errs) = AppModel.removeMany(extras, permanently: permanently)
+                removedExtras = ok
+                failures += errs
+                HFCacheIndex.applyRefsCleanup(refsCleanup)
+                let gone = Set(ok)
+                PackageCacheIndex.pruneIndex(cacheEntries.filter { gone.contains($0.path) })
+            }
+            // APFS frees blocks asynchronously; give it a moment before measuring.
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            let removed = done.map { targets[$0].0 }
+            let freedExpected = done.reduce(0) { $0 + rows[$1].real }
+            let extrasDone = removedExtras
+            let failed = failures
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.busyMessage = nil
+                if !failed.isEmpty { self.errorMessage = failed.joined(separator: "\n") }
+                guard !removed.isEmpty || !extrasDone.isEmpty else { return }
+                Aggregator.remove(removed + extrasDone.compactMap { root.item(atPath: $0) }, root: root)
+                self.refreshFreeSpace()
+                self.lastDelete = DeleteOutcome(
+                    name: label,
+                    expected: failed.isEmpty ? expected : freedExpected, freeBefore: before,
+                    freeAfter: self.freeSpace, trashed: !permanently, failures: failed)
+                self.afterDelete(inColumn: column)
+                for hub in self.hubAnnotations.keys { self.indexHub(hub, force: true) }
+                for (path, index) in self.cacheIndexes { self.indexCache(path, kind: index.kind, force: true) }
+            }
+        }
+    }
+
+    /// Deleted rows all came from `column`; drop everything right of it and refocus its folder.
+    private func afterDelete(inColumn column: Int) {
+        path = Array(path.prefix(column))
+        selected = selected.filter { $0.key < column }
+        focusKey = column == 0 ? nil : (column - 1, [path[column - 1].name + "/"])
+        refresh()
+    }
+
+    /// Deletes many paths. Trashing thousands of cache entries one by one floods the Trash, so
+    /// they are first renamed into one folder beside them (same volume, instant) and that folder
+    /// is trashed as a single item.
+    nonisolated static func removeMany(_ paths: [String], permanently: Bool) -> (removed: [String], failures: [String]) {
+        var removed: [String] = []
+        var failures: [String] = []
+        let fm = FileManager.default
+        func fail(_ path: String, _ error: Error) {
+            failures.append("\((path as NSString).lastPathComponent): \(error.localizedDescription)")
+        }
+        if permanently || paths.count <= 20 {
+            for path in paths {
+                do {
+                    if permanently { try fm.removeItem(atPath: path) }
+                    else { try fm.trashItem(at: URL(fileURLWithPath: path), resultingItemURL: nil) }
+                    removed.append(path)
+                } catch { fail(path, error) }
+            }
+            return (removed, failures)
+        }
+        var common = (paths[0] as NSString).deletingLastPathComponent
+        while !paths.allSatisfy({ $0.hasPrefix(common + "/") }) {
+            common = (common as NSString).deletingLastPathComponent
+        }
+        let stamp = Int(Date().timeIntervalSince1970)
+        let staging = common + "/TrueSweep cleanup \(stamp)"
+        do {
+            try fm.createDirectory(atPath: staging, withIntermediateDirectories: false)
+        } catch {
+            return ([], ["staging folder: \(error.localizedDescription)"])
+        }
+        for (i, path) in paths.enumerated() {
+            do {
+                try fm.moveItem(atPath: path, toPath: staging + "/\(i)-" + (path as NSString).lastPathComponent)
+                removed.append(path)
+            } catch { fail(path, error) }
+        }
+        do {
+            try fm.trashItem(at: URL(fileURLWithPath: staging), resultingItemURL: nil)
+        } catch {
+            failures.append("TrueSweep cleanup folder left at \(staging): \(error.localizedDescription)")
+        }
+        return (removed, failures)
+    }
+
+    func refreshFreeSpace() {
+        freeSpace = currentFreeSpace()
+    }
+
+    private func currentFreeSpace() -> Int64 {
+        var fs = statfs()
+        guard statfs(rootPath, &fs) == 0 else { return 0 }
+        return Int64(fs.f_bavail) * Int64(fs.f_bsize)
+    }
+
+    /// Local APFS snapshots keep deleted blocks alive until they expire.
+    private func checkSnapshots() {
+        Task.detached {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/tmutil")
+            p.arguments = ["listlocalsnapshots", "/"]
+            let pipe = Pipe()
+            p.standardOutput = pipe
+            p.standardError = Pipe()
+            guard (try? p.run()) != nil else { return }
+            p.waitUntilExit()
+            let out = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            let count = out.split(separator: "\n").filter { $0.contains("com.apple") }.count
+            await MainActor.run { [weak self] in self?.snapshotCount = count }
+        }
+    }
+}
