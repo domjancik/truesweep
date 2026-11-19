@@ -93,3 +93,22 @@ private func dir(_ root: DirNode, _ path: String) -> DirNode {
     #expect(root.reportedSize == 3 * plain.allocSize)  // b/hard, a/hardlink, b/clone
     #expect(a.reclaimableSize == 0)
 }
+
+/// Regression: cancelling while workers were mid-read made them publish into lanes `cancel()` had emptied.
+@Test func cancellingMidScanDoesNotCrash() throws {
+    let root = NSTemporaryDirectory() + "truesweep-cancel-\(UUID().uuidString)"
+    defer { try? FileManager.default.removeItem(atPath: root) }
+    for a in 0..<8 {
+        for b in 0..<40 {
+            try FileManager.default.createDirectory(atPath: "\(root)/\(a)/\(b)/x/y", withIntermediateDirectories: true)
+        }
+    }
+    for i in 0..<40 {
+        let scanner = DiskScanner(rootPath: root, threads: 6)
+        let done = DispatchSemaphore(value: 0)
+        Thread { scanner.run(); done.signal() }.start()
+        usleep(UInt32(i % 8) * 200)
+        scanner.cancel()
+        done.wait()
+    }
+}

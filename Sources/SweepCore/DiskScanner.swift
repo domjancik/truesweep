@@ -156,6 +156,12 @@ public final class DiskScanner: @unchecked Sendable {
 
             lock.lock()
             busy -= 1
+            // `cancel()` empties the lanes while this read ran; `lane` may no longer exist.
+            if cancelled {
+                lock.broadcast()
+                lock.unlock()
+                return
+            }
             publish(listing, into: node, lane: lane)
             progress.dirs += 1
             progress.files += listing.files.count + listing.small.count
