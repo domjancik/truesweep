@@ -1,5 +1,7 @@
 # TrueSweep
 
+**[truesweep.vercel.app](https://truesweep.vercel.app)** · [Download](https://github.com/domjancik/truesweep/releases/latest/download/TrueSweep.zip)
+
 OmniDiskSweeper-style column browser for macOS that shows what deleting a folder **actually frees**.
 
 Naive disk tools sum each path's allocated size. On APFS that overstates cleanups badly:
@@ -33,10 +35,16 @@ Partial clones, clone members that are also hard-linked, and snapshot-trapped bl
 
 After a delete the app re-totals the tree it already holds. Copies whose siblings you just deleted may now be freeable; Rescan credits them.
 
-## Run
+## Install
+
+Download `TrueSweep.zip` from the [latest release](https://github.com/domjancik/truesweep/releases/latest) (universal, macOS 14+), or see [the website](https://truesweep.vercel.app). The app is signed with a self-made certificate and is not notarized: on first launch, allow it under System Settings → Privacy & Security → **Open Anyway**, or run `xattr -dr com.apple.quarantine /Applications/TrueSweep.app`.
+
+Grant **Full Disk Access** to the app (or Terminal for the CLI) to read `~/Library` containers; unreadable folders show as such.
+
+## Build
 
 ```sh
-./scripts/bundle.sh          # builds TrueSweep.app (release, ad-hoc signed)
+./scripts/bundle.sh          # builds TrueSweep.app (release, version 0.0.0, no auto-update)
 open TrueSweep.app
 ```
 
@@ -49,7 +57,17 @@ swift build -c release --product tsweep
 
 Tests: `./scripts/test.sh`. CommandLineTools does not always find the Swift Testing macro plugin, so the script passes its path explicitly.
 
-Grant **Full Disk Access** to the app (or Terminal for the CLI) to read `~/Library` containers; unreadable folders show as such.
+`scripts/make-signing-cert.sh` creates the self-signed "TrueSweep Local Signing" identity in its own keychain (empty password). Builds signed with one identity keep their Full Disk Access grant across rebuilds and updates.
+
+## Releases and updates
+
+Every push to `main` runs `.github/workflows/release.yml`: tests, a universal build via `scripts/release.sh`, signing with the project identity (secrets `SIGNING_P12`, `SIGNING_P12_PASSWORD`), and a GitHub release `v0.1.<run number>` with `TrueSweep.zip` and `tsweep-macos.tar.gz`.
+
+Release builds check the latest release at launch and every 6 hours. **Update and Relaunch** downloads it, checks that it is signed by the same identity as the running app, swaps the bundle and relaunches. Local builds (version 0.0.0) never update themselves.
+
+## Crash reports
+
+The app logs launches, scans, deletes and updates to `~/Library/Logs/TrueSweep/truesweep.log`. A crash adds the Swift error message and a backtrace there; macOS writes its own report to `~/Library/Logs/DiagnosticReports/TrueSweep-*.ips`. On the next launch a banner offers **Report on GitHub…**, which opens a prefilled issue with the faulting stack and the last log lines. Nothing is sent until you submit the issue. **TrueSweep → Show Logs in Finder** opens the log folder.
 
 ## Caches it understands
 
@@ -95,3 +113,7 @@ Like OmniDiskSweeper 1.9+, the browser opens as soon as a scan starts:
 
 - **Move to Trash**: space is freed when the Trash is emptied.
 - **Delete Now…**: permanent `removeItem`, with confirmation. Afterwards the app shows expected vs measured change in volume free space.
+
+## Thanks, OmniDiskSweeper
+
+TrueSweep copies its whole idea from [OmniDiskSweeper](https://www.omnigroup.com/more), which The Omni Group has given away for decades. If it ever saved you, support them by buying one of their apps.
