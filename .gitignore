@@ -2,3 +2,5 @@
 TrueSweep.app/
 .swiftpm/
 .DS_Store
+dist/
+.vercel/

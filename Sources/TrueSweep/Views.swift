@@ -5,13 +5,31 @@ import SweepCore
 @main
 struct TrueSweepApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
-    @StateObject private var model = AppModel()
+    @StateObject private var model: AppModel
+    @StateObject private var updater: Updater
+
+    init() {
+        Diagnostics.start()
+        _model = StateObject(wrappedValue: AppModel())
+        _updater = StateObject(wrappedValue: Updater())
+    }
 
     var body: some Scene {
         WindowGroup("TrueSweep") {
             ContentView()
                 .environmentObject(model)
+                .environmentObject(updater)
                 .frame(minWidth: 900, minHeight: 560)
+        }
+        .commands {
+            CommandGroup(after: .appInfo) {
+                if updater.enabled {
+                    Button("Check for Updates…") { Task { await updater.check(userInitiated: true) } }
+                }
+                Button("Show Logs in Finder") {
+                    NSWorkspace.shared.activateFileViewerSelecting([Diagnostics.logFile])
+                }
+            }
         }
     }
 }
@@ -28,10 +46,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 struct ContentView: View {
     @EnvironmentObject var model: AppModel
+    @EnvironmentObject var updater: Updater
 
     var body: some View {
         VStack(spacing: 0) {
             Toolbar()
+            if let report = model.crashReport {
+                CrashBanner(report: report)
+            }
+            if let release = updater.available {
+                UpdateBanner(release: release)
+            }
             if model.snapshotCount > 0 {
                 Banner(text: "\(model.snapshotCount) local Time Machine snapshot(s) on this Mac. Data they captured stays on disk after you delete it, until macOS expires them (about 24 hours). List them with: tmutil listlocalsnapshots /")
             }
@@ -51,6 +76,66 @@ struct ContentView: View {
         } message: {
             Text(model.errorMessage ?? "")
         }
+        .alert("Updates", isPresented: Binding(
+            get: { updater.error != nil || (updater.status != nil && updater.available == nil) },
+            set: { if !$0 { updater.error = nil; updater.status = nil } })
+        ) {
+            Button("OK") {}
+        } message: {
+            Text(updater.error ?? updater.status ?? "")
+        }
+    }
+}
+
+struct CrashBanner: View {
+    @EnvironmentObject var model: AppModel
+    let report: Diagnostics.CrashReport
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "ant.fill").foregroundStyle(.red)
+            Text("TrueSweep crashed on \(report.date.formatted(date: .abbreviated, time: .shortened)). Reporting it helps fix it.")
+                .font(.caption)
+            Spacer()
+            Button("Report on GitHub…") {
+                NSWorkspace.shared.open(Diagnostics.issueURL(for: report))
+                dismiss()
+            }
+            Button("Show Report") { NSWorkspace.shared.activateFileViewerSelecting([report.url, Diagnostics.logFile]) }
+            Button("Dismiss") { dismiss() }
+        }
+        .controlSize(.small)
+        .padding(.horizontal, 12).padding(.vertical, 6)
+        .background(Color.red.opacity(0.10))
+    }
+
+    private func dismiss() {
+        Diagnostics.markSeen(report)
+        model.crashReport = nil
+    }
+}
+
+struct UpdateBanner: View {
+    @EnvironmentObject var updater: Updater
+    let release: Updater.Release
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "arrow.down.circle.fill").foregroundStyle(.green)
+            Text("TrueSweep \(release.version) is available (you have \(Diagnostics.version)).").font(.caption)
+            Spacer()
+            if let status = updater.status {
+                ProgressView().controlSize(.small)
+                Text(status).font(.caption).foregroundStyle(.secondary)
+            } else {
+                Button("What's New") { NSWorkspace.shared.open(release.page) }
+                Button("Update and Relaunch") { updater.install(release) }
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .controlSize(.small)
+        .padding(.horizontal, 12).padding(.vertical, 6)
+        .background(Color.green.opacity(0.10))
     }
 }
 

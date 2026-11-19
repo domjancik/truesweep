@@ -1,0 +1,57 @@
+# Every push to main is tested, built as a universal app, signed with the project identity
+# and published as a GitHub release. The app updates itself from the latest release.
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["site/**", "**.md"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: macos-26
+    env:
+      VERSION: 0.1.${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Test
+        run: swift test
+
+      - name: Import signing identity
+        env:
+          SIGNING_P12: ${{ secrets.SIGNING_P12 }}
+          SIGNING_P12_PASSWORD: ${{ secrets.SIGNING_P12_PASSWORD }}
+        run: |
+          KC="$HOME/Library/Keychains/truesweep-signing.keychain-db"
+          security create-keychain -p "" "$KC"
+          security set-keychain-settings "$KC"
+          security unlock-keychain -p "" "$KC"
+          echo "$SIGNING_P12" | base64 -D > "$RUNNER_TEMP/id.p12"
+          security import "$RUNNER_TEMP/id.p12" -k "$KC" -P "$SIGNING_P12_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "" "$KC" >/dev/null
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          rm "$RUNNER_TEMP/id.p12"
+
+      - name: Build
+        run: ./scripts/release.sh
+
+      - name: Check signature
+        run: |
+          codesign --verify --strict --verbose=2 TrueSweep.app
+          codesign -dr - TrueSweep.app 2>&1 | grep -q 'certificate leaf' || { echo "app is not signed with the project identity"; exit 1; }
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v$VERSION" dist/TrueSweep.zip dist/tsweep-macos.tar.gz \
+            --target "$GITHUB_SHA" --title "TrueSweep $VERSION" --generate-notes

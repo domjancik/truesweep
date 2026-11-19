@@ -2,11 +2,17 @@
 # Builds a release TrueSweep.app next to Package.swift.
 set -eu
 cd "$(dirname "$0")/.."
-swift build -c release --product TrueSweep
+# ARCH_FLAGS="--arch arm64 --arch x86_64" builds a universal binary (see release.sh).
+swift build -c release --product TrueSweep ${ARCH_FLAGS:-}
+# Xcode and CommandLineTools put universal builds in different folders.
+BIN=$(swift build -c release ${ARCH_FLAGS:-} --show-bin-path)
+# VERSION is set by release.sh; such builds also update themselves from GitHub releases.
+VERSION=${VERSION:-0.0.0}
+if [ "$VERSION" = "0.0.0" ]; then AUTO_UPDATE=false; else AUTO_UPDATE=true; fi
 APP=TrueSweep.app
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp .build/release/TrueSweep "$APP/Contents/MacOS/TrueSweep"
+cp "$BIN/TrueSweep" "$APP/Contents/MacOS/TrueSweep"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -17,7 +23,9 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleExecutable</key><string>TrueSweep</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
-  <key>CFBundleShortVersionString</key><string>0.1</string>
+  <key>CFBundleShortVersionString</key><string>$VERSION</string>
+  <key>CFBundleVersion</key><string>$VERSION</string>
+  <key>TrueSweepAutoUpdate</key><$AUTO_UPDATE/>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict></plist>

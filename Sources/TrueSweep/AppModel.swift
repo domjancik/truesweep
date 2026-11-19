@@ -166,6 +166,8 @@ final class AppModel: ObservableObject {
     @Published var confirmPermanent = false
     /// Lockfile search progress, shown in the toolbar.
     @Published var packageStatus: String?
+    /// A macOS crash report from an earlier run, offered for reporting once.
+    @Published var crashReport: Diagnostics.CrashReport? = Diagnostics.unseenCrash()
 
     private var scanner: DiskScanner?
     private var timer: Timer?
@@ -459,6 +461,7 @@ final class AppModel: ObservableObject {
     }
 
     func scan(_ target: String) {
+        Diagnostics.log("scan \(target)")
         cancel()
         rootPath = target
         path = []
@@ -491,6 +494,9 @@ final class AppModel: ObservableObject {
                 guard let self, self.scanner === s else { return }
                 self.timer?.invalidate()
                 self.progress = s.snapshot()
+                if let p = self.progress {
+                    Diagnostics.log("scan \(s.isCancelled ? "cancelled" : "finished"): \(p.files) files, \(p.dirs) folders, \(p.errors) unreadable")
+                }
                 self.scanning = false
                 self.refresh()
                 self.refreshFreeSpace()
@@ -501,6 +507,7 @@ final class AppModel: ObservableObject {
     }
 
     func cancel() {
+        if scanning { Diagnostics.log("cancel scan") }
         scanner?.cancel()
         timer?.invalidate()
         scanning = false
@@ -629,6 +636,7 @@ final class AppModel: ObservableObject {
     /// they are first renamed into one folder beside them (same volume, instant) and that folder
     /// is trashed as a single item.
     nonisolated static func removeMany(_ paths: [String], permanently: Bool) -> (removed: [String], failures: [String]) {
+        Diagnostics.log("\(permanently ? "delete" : "trash") \(paths.count) item(s), first \(paths.first ?? "")")
         var removed: [String] = []
         var failures: [String] = []
         let fm = FileManager.default
