@@ -18,6 +18,10 @@ public final class LiveTree {
     /// Subtrees dropped by the last refresh. Kept alive one more round, so a row snapshot still
     /// holding one of their nodes can read its parent chain until the next redraw.
     private var retired: [DirNode] = []
+    /// Set when a refresh found a new link or clone of a file the tree cannot locate (one folded
+    /// into a folder's small-file total). That file's folder still counts it as unshared, so
+    /// Real can be overstated there until a rescan.
+    public private(set) var needsRescan = false
 
     /// `root` must have been through `Aggregator.compute`.
     public init(root: DirNode, keepFilesAbove: Int64 = 1_000_000) {
@@ -131,6 +135,7 @@ public final class LiveTree {
         var inside = Set<ObjectIdentifier>([ObjectIdentifier(t)])
         for c in added { Self.forEachNode(c) { inside.insert(ObjectIdentifier($0)) } }
         var followUps: [ObjectIdentifier: DirNode] = [:]
+        var missing = Set<GroupKey>()
         for key in touched {
             let g = groups.group(key)
             let now = (g?.members.count ?? 0, g?.expected ?? 0)
@@ -139,8 +144,38 @@ public final class LiveTree {
                 let d = m.takeUnretainedValue()
                 if !inside.contains(ObjectIdentifier(d)) { followUps[ObjectIdentifier(d)] = d }
             }
+            // A new link or clone of a file the group does not know about yet: that file sits
+            // in some folder that had no change of its own and still counts it as unshared.
+            if let g, g.members.count < Int(g.expected) {
+                let shortBefore = before[key].map { Int($0.1) - $0.0 } ?? 0
+                if Int(g.expected) - g.members.count > shortBefore { missing.insert(key) }
+            }
+        }
+        if !missing.isEmpty {
+            let found = locate(missing, skipping: inside)
+            for d in found.dirs { followUps[ObjectIdentifier(d)] = d }
+            if found.keys.count < missing.count { needsRescan = true }
         }
         return Array(followUps.values)
+    }
+
+    /// Finds folders holding named files that belong to `keys` without being members yet, by
+    /// file id (hard links) or clone id (clones). Files folded into small-file totals keep no ids.
+    private func locate(_ keys: Set<GroupKey>, skipping inside: Set<ObjectIdentifier>) -> (dirs: [DirNode], keys: Set<GroupKey>) {
+        var dirs: [DirNode] = []
+        var found = Set<GroupKey>()
+        Self.forEachNode(root) { d in
+            guard !inside.contains(ObjectIdentifier(d)) else { return }
+            var hit = false
+            for f in d.files where f.kind == .file {
+                for key in [GroupKey.inode(f.fileID), .clone(f.cloneID)] where keys.contains(key) {
+                    found.insert(key)
+                    hit = true
+                }
+            }
+            if hit { dirs.append(d) }
+        }
+        return (dirs, found)
     }
 
     static func forEachNode(_ top: DirNode, _ body: (DirNode) -> Void) {
