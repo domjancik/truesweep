@@ -635,6 +635,7 @@ final class AppModel: ObservableObject {
                     for d in live.apply(r) { followUps[ObjectIdentifier(d)] = d }
                 }
                 self.afterTreeChange(paths: reads.map(\.path))
+                Diagnostics.log("live: re-read \(reads.count) folder(s)\(round > 0 ? ", follow-up" : ""): \(reads.map(\.path).prefix(3).joined(separator: ", "))")
                 if !followUps.isEmpty && round < 5 {
                     self.reread(followUps.values.map { ($0, false) }, round: round + 1)
                 } else {
