@@ -42,12 +42,15 @@ public final class LiveTree {
         public let path: String
         public let deep: Bool
         let scanner: DiskScanner
+        /// Subfolders listed but not read, because the tree already had them.
+        let skipped: Set<String>
 
-        init(target: DirNode, path: String, deep: Bool, scanner: DiskScanner) {
+        init(target: DirNode, path: String, deep: Bool, scanner: DiskScanner, skipped: Set<String>) {
             self.target = target
             self.path = path
             self.deep = deep
             self.scanner = scanner
+            self.skipped = skipped
         }
 
         /// Reads the folder from disk. Safe off the tree's thread.
@@ -61,7 +64,7 @@ public final class LiveTree {
         let path = target === root ? root.name : target.path
         let scanner = DiskScanner(branch: target, path: path, skipChildren: skip,
                                   keepFilesAbove: keepFilesAbove, threads: deep ? threads : 1)
-        return Refresh(target: target, path: path, deep: deep, scanner: scanner)
+        return Refresh(target: target, path: path, deep: deep, scanner: scanner, skipped: skip)
     }
 
     /// Reads and applies in one call. For tests and the CLI.
@@ -121,10 +124,13 @@ public final class LiveTree {
         t.ownHardLinkAlloc = fresh.ownHardLinkAlloc
         t.groupKeys = fresh.groupKeys
         var added: [DirNode] = []
+        // A skipped folder that left the tree since `prepare` arrives unread: read it next.
+        var unread: [DirNode] = []
         t.dirs = fresh.dirs.map { c in
             if let old = kept[c.name] { return old }
             t.adopt(c)
             added.append(c)
+            if r.skipped.contains(c.name) { unread.append(c) }
             return c
         }
         touched.formUnion(groups.merge(r.scanner.groups, replacing: fresh, with: t))
@@ -138,6 +144,7 @@ public final class LiveTree {
         var inside = Set<ObjectIdentifier>([ObjectIdentifier(t)])
         for c in added { Self.forEachNode(c) { inside.insert(ObjectIdentifier($0)) } }
         var followUps: [ObjectIdentifier: DirNode] = [:]
+        for c in unread { followUps[ObjectIdentifier(c)] = c }
         var missing = Set<GroupKey>()
         for key in touched {
             let g = groups.group(key)
@@ -229,7 +236,8 @@ public final class LiveTree {
     public func plan(_ changes: [Change], limit: Int = 128) -> Plan {
         var targets: [ObjectIdentifier: (node: DirNode, deep: Bool)] = [:]
         for c in changes {
-            guard let (node, exact) = nearestNode(to: c.path) else { continue }
+            // Another volume mounted inside the tree is not scanned, so its changes are not ours.
+            guard let (node, exact) = nearestNode(to: c.path), !node.isMountPoint else { continue }
             if node === root && c.deep { return .rescanAll }
             let deep = c.deep && exact
             let id = ObjectIdentifier(node)

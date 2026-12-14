@@ -172,7 +172,12 @@ final class AppModel: ObservableObject {
     @Published var liveUpdates = UserDefaults.standard.object(forKey: "liveUpdates") as? Bool ?? true {
         didSet {
             UserDefaults.standard.set(liveUpdates, forKey: "liveUpdates")
-            if !liveUpdates { stopWatching() } else if live != nil, watcher == nil { startWatching(held: false) }
+            if !liveUpdates {
+                stopWatching()
+            } else if live != nil, watcher == nil {
+                startWatching(held: false)
+                liveNote = "Following changes from now on. Rescan to include changes made while it was off."
+            }
         }
     }
     /// A changed folder is being read or merged into the tree.
@@ -185,8 +190,11 @@ final class AppModel: ObservableObject {
     /// held too many clone paths to follow.
     private var live: LiveTree?
     private var watcher: FileWatcher?
-    /// Changes that arrived while a refresh was running.
+    /// Changes that arrived while a refresh or a delete was running.
     private var queuedChanges: [LiveTree.Change] = []
+    /// Folders to re-read once the running refresh or delete is done.
+    private var pendingFollowUps: [ObjectIdentifier: DirNode] = [:]
+    private var inFlight: [LiveTree.Refresh] = []
     private var lastAutoRescan: Date?
     private var timer: Timer?
     private var focusKey: (column: Int, ids: Set<String>)?
@@ -482,9 +490,13 @@ final class AppModel: ObservableObject {
         Diagnostics.log("scan \(target)")
         cancel()
         stopWatching()
+        for r in inFlight { r.cancel() }
+        inFlight = []
         live = nil
         liveNote = nil
+        liveUpdating = false
         queuedChanges = []
+        pendingFollowUps = [:]
         rootPath = target
         path = []
         selected = [:]
@@ -524,10 +536,18 @@ final class AppModel: ObservableObject {
                 self.scanning = false
                 self.scanner = nil
                 if s.isCancelled {
+                    // A partial tree was never settled: deletes work on it as without groups.
+                    LiveTree.release(s.root)
                     self.stopWatching()
                 } else if s.canRefreshBranches {
                     self.live = LiveTree(root: s.root)
-                    self.watcher?.setHeld(false)
+                    if self.watcher != nil {
+                        self.watcher?.setHeld(false)
+                    } else if self.liveUpdates {
+                        // Turned on mid-scan: changes made during the scan were not seen.
+                        self.startWatching(held: false)
+                        self.liveNote = "Following changes from now on. Rescan to include changes made during the scan."
+                    }
                 } else {
                     LiveTree.release(s.root)
                     self.stopWatching()
@@ -575,7 +595,8 @@ final class AppModel: ObservableObject {
     private func receive(_ batch: FileWatcher.Batch) {
         guard let live, !scanning, watcher != nil else { return }
         guard case .changes(let changes) = batch else { return rescanForWatcher() }
-        if liveUpdating {
+        // One change to the tree at a time: a refresh racing a delete could re-add what it removed.
+        if liveUpdating || busyMessage != nil {
             queuedChanges += changes
             return
         }
@@ -598,7 +619,7 @@ final class AppModel: ObservableObject {
     }
 
     /// Whether the selection can be re-read from disk (⌘R).
-    var canReread: Bool { live != nil && !scanning && !liveUpdating }
+    var canReread: Bool { live != nil && !scanning && !liveUpdating && busyMessage == nil }
 
     /// Re-reads rows from disk: a folder with everything below it, a file or the small-files
     /// row by re-reading the folder it is in.
@@ -607,6 +628,11 @@ final class AppModel: ObservableObject {
         var targets: [ObjectIdentifier: (node: DirNode, deep: Bool)] = [:]
         for row in rows where !row.isVirtual {
             switch row.item {
+            case .dir(let d) where d.isMountPoint:
+                continue
+            case .dir(let d) where d.parent == nil:
+                // Re-reading the whole root builds a second tree beside the first; rescan instead.
+                return scan(rootPath)
             case .dir(let d):
                 targets[ObjectIdentifier(d)] = (d, true)
             case .file(_, let d), .smallFiles(let d):
@@ -626,10 +652,12 @@ final class AppModel: ObservableObject {
         liveUpdating = true
         watcher?.setHeld(true)
         let reads = targets.map { live.prepare($0.node, deep: $0.deep) }
+        inFlight = reads
         Task.detached(priority: .utility) {
             for r in reads { r.read() }
             await MainActor.run { [weak self] in
                 guard let self, self.live === live else { return }
+                self.inFlight = []
                 var followUps: [ObjectIdentifier: DirNode] = [:]
                 for r in reads {
                     for d in live.apply(r) { followUps[ObjectIdentifier(d)] = d }
@@ -639,6 +667,9 @@ final class AppModel: ObservableObject {
                 if !followUps.isEmpty && round < 5 {
                     self.reread(followUps.values.map { ($0, false) }, round: round + 1)
                 } else {
+                    if !followUps.isEmpty {
+                        self.liveNote = "Some shared files changed in many folders at once; Real may be off until you rescan."
+                    }
                     self.finishReread()
                 }
             }
@@ -650,12 +681,25 @@ final class AppModel: ObservableObject {
         if live?.needsRescan == true {
             liveNote = "A new hard link or clone of a small file was found; Real may be overstated somewhere until you rescan."
         }
+        drainLive()
+    }
+
+    /// Runs what waited for the last refresh or delete: follow-ups first, then queued changes.
+    private func drainLive() {
+        guard canReread else { return }
+        let w = watcher
+        if !pendingFollowUps.isEmpty {
+            let followUps = pendingFollowUps.values.map { ($0, false) }
+            pendingFollowUps = [:]
+            return reread(followUps)
+        }
         if !queuedChanges.isEmpty {
             let changes = queuedChanges
             queuedChanges = []
             receive(.changes(changes))
         }
-        if !liveUpdating { watcher?.setHeld(false) }
+        // `receive` may have started a refresh, or a rescan with a new watcher of its own.
+        if !liveUpdating, !scanning, watcher === w { w?.setHeld(false) }
     }
 
     /// After folders were re-read: point the open columns at the current nodes and re-read
@@ -684,8 +728,9 @@ final class AppModel: ObservableObject {
             d = next
         }
         if current.count < path.count {
+            // Like after a delete: keep the last folder that still exists open and focused.
             selected = selected.filter { $0.key < current.count }
-            if let key = focusKey, key.column >= current.count { focusKey = nil }
+            focusKey = current.isEmpty ? nil : (current.count - 1, [current[current.count - 1].name + "/"])
             openGroup = nil
         }
         path = current
@@ -780,7 +825,9 @@ final class AppModel: ObservableObject {
                 guard let self else { return }
                 self.busyMessage = nil
                 if !failed.isEmpty { self.errorMessage = failed.joined(separator: "\n") }
-                guard !removed.isEmpty || !extrasDone.isEmpty else { return }
+                // A rescan meanwhile replaced the tree; it already reflects the delete.
+                guard self.root === root else { return }
+                guard !removed.isEmpty || !extrasDone.isEmpty else { return self.drainLive() }
                 // A live update may have replaced some of these nodes meanwhile.
                 let items = (removed + extrasDone.compactMap { root.item(atPath: $0) }).filter { item in
                     switch item {
@@ -798,7 +845,8 @@ final class AppModel: ObservableObject {
                 for hub in self.hubAnnotations.keys { self.indexHub(hub, force: true) }
                 for (path, index) in self.cacheIndexes { self.indexCache(path, kind: index.kind, force: true) }
                 // Other links or clones of what was deleted now count differently.
-                if self.canReread, !followUps.isEmpty { self.reread(followUps.map { ($0, false) }) }
+                for d in followUps { self.pendingFollowUps[ObjectIdentifier(d)] = d }
+                self.drainLive()
             }
         }
     }

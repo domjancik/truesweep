@@ -131,7 +131,9 @@ public final class DirNode: @unchecked Sendable {
     }
 
     deinit {
-        if parent == nil { RootGroups.set(self, nil) }
+        // Only roots have depth 0. Reading `parent` here would retain it, and a node can
+        // outlive its parent (a deleted folder's child still held by a row).
+        if storedDepth == 0 { RootGroups.set(self, nil) }
     }
 
     /// This directory's own contribution to its subtree sums.

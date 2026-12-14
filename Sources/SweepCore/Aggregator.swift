@@ -69,7 +69,7 @@ public enum Aggregator {
         for item in items {
             switch item {
             case .dir(let d):
-                guard let p = d.parent, !d.isDetached else { continue }
+                guard !d.isDetached, let p = d.parent else { continue }
                 p.detachChild(d)
                 touched.formUnion(detachMembers(of: d, groups: root.groups))
                 changed.append(p)
