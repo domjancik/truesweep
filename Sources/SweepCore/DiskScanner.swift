@@ -66,14 +66,21 @@ public final class DiskScanner: @unchecked Sendable {
     private var cancelled = false
     private var progress = ScanProgress(files: 0, dirs: 0, reportedBytes: 0, errors: 0, currentPath: "", finished: false)
     private var rootDev: Int32 = 0
-    let groups = GroupTable()
+    let groups: GroupTable
+    /// Clone paths a scan lists by folder, so branches can be refreshed later. Each costs about
+    /// 16 bytes; a whole volume can hold 90 million.
+    public static let defaultMemberLimit = 4_000_000
     /// Branch scans only: subfolders of the root that keep their existing nodes and are not read.
     private let skipChildren: Set<String>
 
     /// - Parameter keepFilesAbove: files smaller than this are folded into per-directory totals
     ///   (shared ones keep an unnamed record). 0 keeps every file as a named entry.
-    public init(rootPath: String, threads: Int = 6, keepFilesAbove: Int64 = 1_000_000) {
+    /// - Parameter memberLimit: clone paths listed by folder; past it the tree stays exact for
+    ///   this scan but cannot be refreshed by branch (`canRefreshBranches`).
+    public init(rootPath: String, threads: Int = 6, keepFilesAbove: Int64 = 1_000_000,
+                memberLimit: Int = DiskScanner.defaultMemberLimit) {
         self.keepFilesAbove = keepFilesAbove
+        self.groups = GroupTable(memberLimit: memberLimit)
         var resolved = [CChar](repeating: 0, count: Int(PATH_MAX))
         if realpath(rootPath, &resolved) != nil {
             self.rootPath = String(cString: resolved)
@@ -94,9 +101,14 @@ public final class DiskScanner: @unchecked Sendable {
         self.rootPath = path
         self.threadCount = max(1, min(threads, 32))
         self.skipChildren = skipChildren
+        self.groups = GroupTable()
         self.root = DirNode(name: target.name, parent: target.parent)
         root.pendingDirs = 1
     }
+
+    /// False when the scan held more clone paths than `memberLimit`. The tree is exact, but its
+    /// groups are too coarse for `LiveTree`.
+    public var canRefreshBranches: Bool { !groups.overflowed }
 
     /// Runs `body` while no worker is changing the tree.
     public func withLock<T>(_ body: () throws -> T) rethrows -> T {
@@ -340,8 +352,9 @@ public final class DiskScanner: @unchecked Sendable {
                         entry.reclaimable = entry.exclusiveBytes
                         l.credit += entry.reclaimable
                         if entry.isCloneGroupMember {
-                            groups.add(.clone(cloneID), expected: refCnt, credit: entry.sharedBytes, alloc: 0, at: node)
-                            l.groupKeys.append(.clone(cloneID))
+                            if groups.add(.clone(cloneID), expected: refCnt, credit: entry.sharedBytes, alloc: 0, at: node) {
+                                l.groupKeys.append(.clone(cloneID))
+                            }
                         }
                     }
                     if alloc >= keepFilesAbove {

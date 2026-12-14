@@ -30,6 +30,9 @@ struct TrueSweepApp: App {
                     NSWorkspace.shared.activateFileViewerSelecting([Diagnostics.logFile])
                 }
             }
+            CommandGroup(after: .toolbar) {
+                Toggle("Follow Changes on Disk", isOn: $model.liveUpdates)
+            }
         }
     }
 }
@@ -37,6 +40,8 @@ struct TrueSweepApp: App {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Launched as a bare SwiftPM binary there is no bundle telling AppKit this is a GUI app.
+        // An app bundle is activated by Launch Services, or stays behind when opened with -g.
+        guard Bundle.main.bundleIdentifier == nil else { return }
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
     }
@@ -173,6 +178,7 @@ struct Toolbar: View {
             .disabled(model.knownCaches.isEmpty)
             if model.root != nil && !model.scanning {
                 Button { model.scan(model.rootPath) } label: { Label("Rescan", systemImage: "arrow.clockwise") }
+                    .keyboardShortcut("r", modifiers: [.command, .shift])
             }
             if model.scanning {
                 Button("Stop") { model.cancel() }
@@ -183,6 +189,14 @@ struct Toolbar: View {
                 }
             }
             Spacer()
+            if model.liveUpdating {
+                ProgressView().controlSize(.mini)
+                Text("Updating").font(.caption).foregroundStyle(.secondary)
+            }
+            if let note = model.liveNote {
+                Image(systemName: "info.circle").foregroundStyle(.secondary).help(note)
+                Text(note).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail).help(note)
+            }
             if let status = model.packageStatus {
                 ProgressView().controlSize(.small)
                 Text(status).font(.caption).foregroundStyle(.secondary).lineLimit(1)
@@ -259,6 +273,14 @@ struct ColumnView: View {
             RowView(row: row, scale: scale).tag(row.id)
         }
         .listStyle(.plain)
+        .contextMenu(forSelectionType: String.self) { ids in
+            let rows = column.rows.filter { ids.contains($0.id) && !$0.isVirtual }
+            if !rows.isEmpty {
+                Button(rows.count == 1 && rows[0].isDir ? "Refresh Folder" : "Refresh") { model.reread(rows) }
+                    .disabled(!model.canReread)
+                Button("Reveal in Finder") { model.reveal(rows.map(\.item)) }
+            }
+        }
         .overlay {
             if column.rows.isEmpty, let note = column.emptyNote {
                 Text(note).font(.caption).foregroundStyle(.secondary)
@@ -384,14 +406,20 @@ struct DetailBar: View {
                     if let msg = model.busyMessage {
                         HStack { ProgressView().controlSize(.small); Text(msg).font(.caption) }
                     } else {
-                        Button("Reveal in Finder") { model.reveal(rows.map(\.item)) }
+                        HStack {
+                            Button("Refresh") { model.reread(rows) }
+                                .keyboardShortcut("r", modifiers: .command)
+                                .disabled(!model.canReread)
+                                .help("Re-read the selection from disk (⌘R). Rescan (⇧⌘R) reads everything again.")
+                            Button("Reveal in Finder") { model.reveal(rows.map(\.item)) }
+                        }
                         HStack {
                             Button("Move to Trash") { model.confirmTrash = true }
                                 .keyboardShortcut(.delete, modifiers: .command)
                             Button("Delete Now…", role: .destructive) { model.confirmPermanent = true }
                         }
                         // Real sizes are final only after the scan; deleting mid-scan would race the workers.
-                        .disabled(deletable.isEmpty || model.scanning)
+                        .disabled(deletable.isEmpty || model.scanning || model.liveUpdating)
                     }
                 }
                 .confirmationDialog("Move \(title) to Trash?", isPresented: $model.confirmTrash) {

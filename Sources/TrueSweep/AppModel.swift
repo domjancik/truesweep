@@ -168,8 +168,26 @@ final class AppModel: ObservableObject {
     @Published var packageStatus: String?
     /// A macOS crash report from an earlier run, offered for reporting once.
     @Published var crashReport: Diagnostics.CrashReport? = Diagnostics.unseenCrash()
+    /// Follow changes on disk after a scan. On by default.
+    @Published var liveUpdates = UserDefaults.standard.object(forKey: "liveUpdates") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(liveUpdates, forKey: "liveUpdates")
+            if !liveUpdates { stopWatching() } else if live != nil, watcher == nil { startWatching(held: false) }
+        }
+    }
+    /// A changed folder is being read or merged into the tree.
+    @Published var liveUpdating = false
+    /// Why folders cannot be refreshed, or why some sizes may be stale.
+    @Published var liveNote: String?
 
     private var scanner: DiskScanner?
+    /// The finished scan, kept current by folder refreshes; nil while scanning or when the scan
+    /// held too many clone paths to follow.
+    private var live: LiveTree?
+    private var watcher: FileWatcher?
+    /// Changes that arrived while a refresh was running.
+    private var queuedChanges: [LiveTree.Change] = []
+    private var lastAutoRescan: Date?
     private var timer: Timer?
     private var focusKey: (column: Int, ids: Set<String>)?
     /// Hugging Face caches found in the scanned tree, keyed by hub path.
@@ -463,6 +481,10 @@ final class AppModel: ObservableObject {
     func scan(_ target: String) {
         Diagnostics.log("scan \(target)")
         cancel()
+        stopWatching()
+        live = nil
+        liveNote = nil
+        queuedChanges = []
         rootPath = target
         path = []
         selected = [:]
@@ -479,6 +501,8 @@ final class AppModel: ObservableObject {
         root = s.root
         refresh()
         indexHubsAboveRoot()
+        // Watch from the start; changes made during the scan are applied once it finishes.
+        if liveUpdates { startWatching(held: true) }
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.scanner === s, self.scanning else { return }
@@ -498,6 +522,18 @@ final class AppModel: ObservableObject {
                     Diagnostics.log("scan \(s.isCancelled ? "cancelled" : "finished"): \(p.files) files, \(p.dirs) folders, \(p.errors) unreadable")
                 }
                 self.scanning = false
+                self.scanner = nil
+                if s.isCancelled {
+                    self.stopWatching()
+                } else if s.canRefreshBranches {
+                    self.live = LiveTree(root: s.root)
+                    self.watcher?.setHeld(false)
+                } else {
+                    LiveTree.release(s.root)
+                    self.stopWatching()
+                    self.liveNote = "Live updates and Refresh are off for this scan: it holds too many cloned files to follow. Rescan to update."
+                    Diagnostics.log("live updates off: clone paths over \(DiskScanner.defaultMemberLimit)")
+                }
                 self.refresh()
                 self.refreshFreeSpace()
                 // Entry sizes were partial while the scan ran.
@@ -510,7 +546,148 @@ final class AppModel: ObservableObject {
         if scanning { Diagnostics.log("cancel scan") }
         scanner?.cancel()
         timer?.invalidate()
+        if scanning { stopWatching() }
         scanning = false
+    }
+
+    // MARK: Live updates
+
+    private func startWatching(held: Bool) {
+        guard let root else { return }
+        let w = FileWatcher(root: root.name) { batch in
+            // The handler runs on the watcher's queue; never wait on main from it.
+            Task { @MainActor [weak self] in self?.receive(batch) }
+        }
+        if held { w.setHeld(true) }
+        guard w.start() else {
+            Diagnostics.log("live updates: cannot watch \(root.name)")
+            return
+        }
+        watcher = w
+    }
+
+    private func stopWatching() {
+        watcher?.stop()
+        watcher = nil
+        queuedChanges = []
+    }
+
+    private func receive(_ batch: FileWatcher.Batch) {
+        guard let live, !scanning, watcher != nil else { return }
+        guard case .changes(let changes) = batch else { return rescanForWatcher() }
+        if liveUpdating {
+            queuedChanges += changes
+            return
+        }
+        switch live.plan(changes) {
+        case .rescanAll: rescanForWatcher()
+        case .refresh(let targets): reread(targets)
+        }
+    }
+
+    /// FSEvents lost events, the root moved, or a change was too spread out to refresh by
+    /// folder. Rescans at most every ten minutes; otherwise says the sizes may be stale.
+    private func rescanForWatcher() {
+        if let last = lastAutoRescan, Date().timeIntervalSince(last) < 600 {
+            liveNote = "Many changes on disk at once; sizes may be out of date. Rescan to update."
+            return
+        }
+        Diagnostics.log("live updates: full rescan")
+        lastAutoRescan = Date()
+        scan(rootPath)
+    }
+
+    /// Whether the selection can be re-read from disk (⌘R).
+    var canReread: Bool { live != nil && !scanning && !liveUpdating }
+
+    /// Re-reads rows from disk: a folder with everything below it, a file or the small-files
+    /// row by re-reading the folder it is in.
+    func reread(_ rows: [Row]) {
+        guard canReread else { return }
+        var targets: [ObjectIdentifier: (node: DirNode, deep: Bool)] = [:]
+        for row in rows where !row.isVirtual {
+            switch row.item {
+            case .dir(let d):
+                targets[ObjectIdentifier(d)] = (d, true)
+            case .file(_, let d), .smallFiles(let d):
+                if targets[ObjectIdentifier(d)] == nil { targets[ObjectIdentifier(d)] = (d, false) }
+            }
+        }
+        Diagnostics.log("refresh \(targets.count) folder(s)")
+        reread(Array(targets.values))
+    }
+
+    /// Reads folders off the main thread, merges them, then re-reads folders elsewhere whose
+    /// hard links or clones changed with them. The watcher holds new changes meanwhile.
+    private func reread(_ targets: [(node: DirNode, deep: Bool)], round: Int = 0) {
+        guard let live else { return }
+        let targets = targets.filter { !$0.node.isDetached }
+        guard !targets.isEmpty else { return finishReread() }
+        liveUpdating = true
+        watcher?.setHeld(true)
+        let reads = targets.map { live.prepare($0.node, deep: $0.deep) }
+        Task.detached(priority: .utility) {
+            for r in reads { r.read() }
+            await MainActor.run { [weak self] in
+                guard let self, self.live === live else { return }
+                var followUps: [ObjectIdentifier: DirNode] = [:]
+                for r in reads {
+                    for d in live.apply(r) { followUps[ObjectIdentifier(d)] = d }
+                }
+                self.afterTreeChange(paths: reads.map(\.path))
+                if !followUps.isEmpty && round < 5 {
+                    self.reread(followUps.values.map { ($0, false) }, round: round + 1)
+                } else {
+                    self.finishReread()
+                }
+            }
+        }
+    }
+
+    private func finishReread() {
+        liveUpdating = false
+        if live?.needsRescan == true {
+            liveNote = "A new hard link or clone of a small file was found; Real may be overstated somewhere until you rescan."
+        }
+        if !queuedChanges.isEmpty {
+            let changes = queuedChanges
+            queuedChanges = []
+            receive(.changes(changes))
+        }
+        if !liveUpdating { watcher?.setHeld(false) }
+    }
+
+    /// After folders were re-read: point the open columns at the current nodes and re-read
+    /// the caches inside them.
+    private func afterTreeChange(paths: [String]) {
+        remapPath()
+        func touches(_ p: String, _ q: String) -> Bool { p == q || p.hasPrefix(q + "/") || q.hasPrefix(p + "/") }
+        for hub in hubAnnotations.keys where paths.contains(where: { touches($0, hub) }) {
+            indexHub(hub, force: true)
+        }
+        for (cache, index) in cacheIndexes where paths.contains(where: { touches($0, cache) }) {
+            indexCache(cache, kind: index.kind, force: true)
+        }
+        refresh()
+    }
+
+    /// A deep refresh replaces the nodes below it: follow the open columns by name, and close
+    /// the ones whose folder is gone.
+    private func remapPath() {
+        guard let root else { return }
+        var d = root
+        var current: [DirNode] = []
+        for old in path {
+            guard let next = d.dirs.first(where: { $0.name == old.name }) else { break }
+            current.append(next)
+            d = next
+        }
+        if current.count < path.count {
+            selected = selected.filter { $0.key < current.count }
+            if let key = focusKey, key.column >= current.count { focusKey = nil }
+            openGroup = nil
+        }
+        path = current
     }
 
     /// One row opens its folder as the next column; several rows (⌘/⇧-click) stay in this
@@ -603,7 +780,14 @@ final class AppModel: ObservableObject {
                 self.busyMessage = nil
                 if !failed.isEmpty { self.errorMessage = failed.joined(separator: "\n") }
                 guard !removed.isEmpty || !extrasDone.isEmpty else { return }
-                Aggregator.remove(removed + extrasDone.compactMap { root.item(atPath: $0) }, root: root)
+                // A live update may have replaced some of these nodes meanwhile.
+                let items = (removed + extrasDone.compactMap { root.item(atPath: $0) }).filter { item in
+                    switch item {
+                    case .dir(let d): return !d.isDetached
+                    case .file(_, let d), .smallFiles(let d): return !d.isDetached
+                    }
+                }
+                let followUps = Aggregator.remove(items, root: root)
                 self.refreshFreeSpace()
                 self.lastDelete = DeleteOutcome(
                     name: label,
@@ -612,6 +796,8 @@ final class AppModel: ObservableObject {
                 self.afterDelete(inColumn: column)
                 for hub in self.hubAnnotations.keys { self.indexHub(hub, force: true) }
                 for (path, index) in self.cacheIndexes { self.indexCache(path, kind: index.kind, force: true) }
+                // Other links or clones of what was deleted now count differently.
+                if self.canReread, !followUps.isEmpty { self.reread(followUps.map { ($0, false) }) }
             }
         }
     }

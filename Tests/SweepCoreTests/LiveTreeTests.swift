@@ -196,3 +196,23 @@ func cloneGroupSplitAcrossSiblings(keep: Int64) throws {
 
     if case .refresh = live.plan([.init(path: base, deep: true)]) { Issue.record("root MustScanSubDirs must rescan") }
 }
+
+/// Past the member limit clone paths are only counted; the totals stay those of a full listing.
+@Test func cloneMemberLimitKeepsTotalsButStopsBranchRefresh() throws {
+    let path = try fixture()
+    defer { try? FileManager.default.removeItem(atPath: path) }
+    let listed = DiskScanner(rootPath: path, keepFilesAbove: 0)
+    let full = listed.run()
+    Aggregator.compute(full)
+    let capped = DiskScanner(rootPath: path, keepFilesAbove: 0, memberLimit: 0)
+    let counted = capped.run()
+    Aggregator.compute(counted)
+    #expect(listed.canRefreshBranches)
+    #expect(!capped.canRefreshBranches)
+    var stack: [(DirNode, DirNode)] = [(full, counted)]
+    while let (a, b) = stack.popLast() {
+        #expect(a.totals == b.totals, "\(a.path)")
+        #expect(a.cloneSharedSize == b.cloneSharedSize, "\(a.path)")
+        for c in a.dirs { stack.append((c, b.dirs.first { $0.name == c.name }!)) }
+    }
+}

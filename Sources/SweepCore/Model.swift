@@ -96,7 +96,7 @@ public final class DirNode: @unchecked Sendable {
     /// Set on the root: every hard-link and clone group in the tree, kept for live updates.
     var groups: GroupTable?
     /// Set when the directory left the tree, so stale group pointers to it are recognised.
-    var isDetached = false
+    public internal(set) var isDetached = false
 
     /// This directory's own contribution to its subtree sums.
     var own: Totals {

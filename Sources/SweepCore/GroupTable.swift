@@ -5,6 +5,10 @@ import os
 /// re-add its members and the group's credit can move to its new lowest common ancestor.
 /// Workers write into it concurrently during a scan; shards keep lock contention low.
 /// Everything else (settling, refreshes) runs on one thread.
+///
+/// A whole volume can hold tens of millions of clone paths. Past `memberLimit` clone paths
+/// stop being listed: the group only counts them and keeps their lowest common ancestor, like
+/// a one-shot scan needs, and the table is `overflowed`, too coarse for refreshing branches.
 final class GroupTable: @unchecked Sendable {
     struct Group {
         /// Paths the volume reports for the inode or clone id (link count or clone refcount).
@@ -15,6 +19,9 @@ final class GroupTable: @unchecked Sendable {
         var alloc: Int64
         /// One entry per member path; a directory holding two links appears twice.
         var members: ContiguousArray<Unmanaged<DirNode>> = []
+        /// Clone paths past the table's limit: counted, with their lowest common ancestor.
+        var unlisted: UInt32 = 0
+        var unlistedAt: Unmanaged<DirNode>?
         /// Where `settle` last put this group's credit, and how much.
         var creditedAt: Unmanaged<DirNode>?
         var creditedAmount: Int64 = 0
@@ -24,21 +31,45 @@ final class GroupTable: @unchecked Sendable {
     private final class Shard {
         var lock = os_unfair_lock()
         var groups: [GroupKey: Group] = [:]
+        var listedClones = 0
+        var overflowed = false
     }
 
     private let shards: [Shard] = (0..<64).map { _ in Shard() }
+    private let shardLimit: Int
+
+    init(memberLimit: Int = .max) {
+        shardLimit = memberLimit / 64
+    }
+
+    /// Some clone paths went uncounted as members: the table cannot follow branch refreshes.
+    var overflowed: Bool { shards.contains { $0.overflowed } }
 
     private func shard(_ key: GroupKey) -> Shard {
         shards[Int((key.raw &* 0x9E37_79B9_7F4A_7C15) >> 58)]
     }
 
     /// Records one member path. The newest reading of the group's counts wins, so a re-read
-    /// member brings a changed link count or refcount with it.
-    func add(_ key: GroupKey, expected: UInt32, credit: Int64, alloc: Int64, at dir: DirNode) {
+    /// member brings a changed link count or refcount with it. Returns false when the path was
+    /// only counted (past the limit), so `dir` must not list the key.
+    @discardableResult
+    func add(_ key: GroupKey, expected: UInt32, credit: Int64, alloc: Int64, at dir: DirNode) -> Bool {
         let s = shard(key)
         os_unfair_lock_lock(&s.lock)
+        defer { os_unfair_lock_unlock(&s.lock) }
+        if key.isClone {
+            if s.listedClones >= shardLimit {
+                s.overflowed = true
+                var g = s.groups[key] ?? Group(expected: expected, credit: credit, alloc: alloc)
+                g.unlisted += 1
+                g.unlistedAt = Unmanaged.passUnretained(g.unlistedAt.map { Aggregator.lowestCommonAncestor($0.takeUnretainedValue(), dir) } ?? dir)
+                s.groups[key] = g
+                return false
+            }
+            s.listedClones += 1
+        }
         Self.append(&s.groups, key, expected: expected, credit: credit, alloc: alloc, member: Unmanaged.passUnretained(dir))
-        os_unfair_lock_unlock(&s.lock)
+        return true
     }
 
     private static func append(
@@ -106,14 +137,14 @@ final class GroupTable: @unchecked Sendable {
                 g.creditedAmount = 0
                 g.creditedAlloc = 0
             }
-            if g.members.isEmpty {
+            if g.members.isEmpty && g.unlisted == 0 {
                 s.groups[key] = nil
                 continue
             }
             // Hard-linked clone members are never registered, so such groups stay incomplete.
-            if g.members.count >= Int(g.expected) {
-                var lca = g.members[0].takeUnretainedValue()
-                for m in g.members.dropFirst() { lca = Aggregator.lowestCommonAncestor(lca, m.takeUnretainedValue()) }
+            if g.members.count + Int(g.unlisted) >= Int(g.expected) {
+                var lca = (g.unlistedAt ?? g.members[0]).takeUnretainedValue()
+                for m in g.members { lca = Aggregator.lowestCommonAncestor(lca, m.takeUnretainedValue()) }
                 lca.groupCredit += g.credit
                 g.creditedAmount = g.credit
                 if !key.isClone {

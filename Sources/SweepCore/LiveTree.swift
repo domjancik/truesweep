@@ -15,15 +15,21 @@ public final class LiveTree {
     public let root: DirNode
     let groups: GroupTable
     let keepFilesAbove: Int64
-    /// Subtrees dropped by the last refresh. Kept alive one more round, so a row snapshot still
-    /// holding one of their nodes can read its parent chain until the next redraw.
+    /// Subtrees dropped by the refreshes applied since the last `prepare`. Kept alive one more
+    /// round, so a row snapshot still holding one of their nodes can read its parent chain
+    /// until the next redraw.
     private var retired: [DirNode] = []
     /// Set when a refresh found a new link or clone of a file the tree cannot locate (one folded
     /// into a folder's small-file total). That file's folder still counts it as unshared, so
     /// Real can be overstated there until a rescan.
     public private(set) var needsRescan = false
 
-    /// `root` must have been through `Aggregator.compute`.
+    /// Frees the groups a tree keeps for refreshing, for a scan that will not be refreshed.
+    /// Deleting from the tree afterwards works as it does without groups.
+    public static func release(_ root: DirNode) { root.groups = nil }
+
+    /// `root` must have been through `Aggregator.compute`, from a scan that
+    /// `canRefreshBranches`.
     public init(root: DirNode, keepFilesAbove: Int64 = 1_000_000) {
         self.root = root
         self.groups = root.groups ?? GroupTable()
@@ -50,6 +56,7 @@ public final class LiveTree {
     }
 
     public func prepare(_ target: DirNode, deep: Bool, threads: Int = 4) -> Refresh {
+        retired = []
         let skip = deep ? Set<String>() : Set(target.dirs.map(\.name))
         let path = target === root ? root.name : target.path
         let scanner = DiskScanner(branch: target, path: path, skipChildren: skip,
@@ -72,12 +79,11 @@ public final class LiveTree {
     public func apply(_ r: Refresh) -> [DirNode] {
         let t = r.target
         let fresh = r.scanner.root
-        retired = []
         guard !t.isDetached, !r.scanner.isCancelled else { return [] }
         if fresh.readError == ENOENT || fresh.readError == ENOTDIR, t.parent != nil {
             // The folder itself is gone.
             let followUps = Aggregator.remove([.dir(t)], root: root)
-            retired = [t]
+            retired.append(t)
             return followUps
         }
 
@@ -129,7 +135,7 @@ public final class LiveTree {
         let changed = groups.settle(touched)
         for c in added { Aggregator.rollUp(c) }
         Aggregator.retotal(changed + [t])
-        retired = dropped
+        retired += dropped
 
         // Members outside the refreshed folder whose group gained or lost paths.
         var inside = Set<ObjectIdentifier>([ObjectIdentifier(t)])

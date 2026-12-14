@@ -37,8 +37,10 @@ public final class FileWatcher: @unchecked Sendable {
     private var held = false
     private var _stats = Stats()
 
-    /// `handler` runs on the watcher's queue. With `ignoreSelf`, changes this process makes
-    /// (the app's own deletes, which already update the tree) are not reported.
+    /// `handler` runs on the watcher's queue, where `stats` and `stop()` also wait: hand the
+    /// batch on asynchronously, and never call either while holding a lock the handler takes.
+    /// With `ignoreSelf`, changes this process makes (the app's own deletes, which already
+    /// update the tree) are not reported.
     public init(root: String, latency: Double = 0.3, quiet: Double = 0.3, maxHold: Double = 3,
                 ignoreSelf: Bool = true, handler: @escaping @Sendable (Batch) -> Void) {
         self.root = root
@@ -83,6 +85,9 @@ public final class FileWatcher: @unchecked Sendable {
         queue.sync {
             flushItem?.cancel()
             pending = [:]
+            rescan = false
+            firstPending = nil
+            held = false
         }
     }
 
