@@ -38,29 +38,56 @@ public struct FileEntry: Sendable {
 
 /// Files below the scanner's keep threshold, folded into one total per directory.
 public struct SmallFiles: Sendable {
-    public var count = 0
+    // 32-bit counts keep `DirNode` in a smaller allocation class; one folder never holds 2^31 files.
+    private var count32: Int32 = 0
+    private var sharedCount32: Int32 = 0
+    public var count: Int {
+        get { Int(count32) }
+        set { count32 = Int32(clamping: newValue) }
+    }
     /// Of `count`, files that are hard-linked or APFS clones.
-    public var sharedCount = 0
+    public var sharedCount: Int {
+        get { Int(sharedCount32) }
+        set { sharedCount32 = Int32(clamping: newValue) }
+    }
     public var allocSize: Int64 = 0
     public var logicalSize: Int64 = 0
     /// Bytes these files free on their own (shared data is credited via `GroupTable`).
     public var exclusive: Int64 = 0
 }
 
+/// A whole volume holds over 14 million of these, so every stored field counts: the layout is
+/// kept at 192 bytes (`DirNodeLayoutTests`). Sizes the node can derive are computed instead.
 public final class DirNode: @unchecked Sendable {
     public let name: String
     /// The tree owns children strongly and callers keep the root alive, so the back pointer
     /// skips the per-object side table a `weak` reference would allocate.
     public private(set) unowned(unsafe) var parent: DirNode?
-    public let depth: Int
 
     public internal(set) var dirs: [DirNode] = []
     public internal(set) var files: [FileEntry] = []
     public internal(set) var small = SmallFiles()
     /// errno when the directory could not be read, 0 otherwise.
     public internal(set) var readError: Int32 = 0
+    /// Folders below (and including) this one not read yet. 0 once this subtree is fully scanned.
+    private var pendingDirs32: Int32 = 0
+    /// Depth below the root; past `UInt16.max` it is counted from the parent chain.
+    private let storedDepth: UInt16
     /// Set when the directory sits on another volume and was not descended into.
     public internal(set) var isMountPoint = false
+    /// Set when the directory left the tree, so stale group pointers to it are recognised.
+    public internal(set) var isDetached = false
+
+    public var depth: Int {
+        if storedDepth < UInt16.max { return Int(storedDepth) }
+        var n = 0
+        var ancestor = parent
+        while let a = ancestor {
+            n += 1
+            ancestor = a.parent
+        }
+        return n
+    }
 
     /// Sums over this subtree, filled by `Aggregator` and kept current by `LiveTree`.
     var totals = Totals()
@@ -76,14 +103,16 @@ public final class DirNode: @unchecked Sendable {
     /// Reported bytes shared with clones/snapshots outside this directory.
     public var cloneSharedSize: Int64 { max(0, sharedSize - hardLinkSharedSize) }
 
-    /// Folders below (and including) this one not read yet. 0 once this subtree is fully scanned.
-    public internal(set) var pendingDirs = 0
+    public internal(set) var pendingDirs: Int {
+        get { Int(pendingDirs32) }
+        set { pendingDirs32 = Int32(clamping: newValue) }
+    }
     public var isScanning: Bool { pendingDirs > 0 }
 
     // This directory's own entries, before roll-up.
-    var ownReported: Int64 = 0
-    var ownLogical: Int64 = 0
-    var ownItems = 0
+    var ownReported: Int64 { files.reduce(small.allocSize) { $0 + $1.allocSize } }
+    var ownLogical: Int64 { files.reduce(small.logicalSize) { $0 + $1.logicalSize } }
+    var ownItems: Int { small.count + files.count }
     /// Bytes this directory's own unshared files free.
     var ownCredit: Int64 = 0
     var ownHardLinkAlloc: Int64 = 0
@@ -93,10 +122,17 @@ public final class DirNode: @unchecked Sendable {
     var hardLinkCredit: Int64 = 0
     /// Hard-link and clone groups this directory's own files belong to, one key per file.
     var groupKeys: [GroupKey] = []
+
     /// Set on the root: every hard-link and clone group in the tree, kept for live updates.
-    var groups: GroupTable?
-    /// Set when the directory left the tree, so stale group pointers to it are recognised.
-    public internal(set) var isDetached = false
+    /// Held beside the tree rather than in it, so other nodes do not pay for the field.
+    var groups: GroupTable? {
+        get { RootGroups.get(self) }
+        set { RootGroups.set(self, newValue) }
+    }
+
+    deinit {
+        if parent == nil { RootGroups.set(self, nil) }
+    }
 
     /// This directory's own contribution to its subtree sums.
     var own: Totals {
@@ -107,7 +143,7 @@ public final class DirNode: @unchecked Sendable {
     public init(name: String, parent: DirNode?) {
         self.name = name
         self.parent = parent
-        self.depth = (parent?.depth ?? -1) + 1
+        self.storedDepth = parent.map { $0.storedDepth == .max ? .max : $0.storedDepth + 1 } ?? 0
     }
 
     public var path: String {
@@ -138,9 +174,6 @@ public final class DirNode: @unchecked Sendable {
     func removeFile(named name: String) -> FileEntry? {
         guard let i = files.firstIndex(where: { $0.name == name }) else { return nil }
         let f = files.remove(at: i)
-        ownReported -= f.allocSize
-        ownLogical -= f.logicalSize
-        ownItems -= 1
         ownCredit -= f.reclaimable
         if f.isHardLinked { ownHardLinkAlloc -= f.allocSize }
         return f
@@ -156,6 +189,22 @@ public final class DirNode: @unchecked Sendable {
         var t = own
         for c in dirs { t += c.totals }
         totals = t
+    }
+}
+
+/// Group tables of root nodes, which are few.
+private enum RootGroups {
+    nonisolated(unsafe) static var tables: [ObjectIdentifier: GroupTable] = [:]
+    static let lock = NSLock()
+
+    static func get(_ root: DirNode) -> GroupTable? {
+        lock.lock(); defer { lock.unlock() }
+        return tables[ObjectIdentifier(root)]
+    }
+
+    static func set(_ root: DirNode, _ table: GroupTable?) {
+        lock.lock(); defer { lock.unlock() }
+        tables[ObjectIdentifier(root)] = table
     }
 }
 

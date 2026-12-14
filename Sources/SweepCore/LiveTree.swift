@@ -117,9 +117,6 @@ public final class LiveTree {
         t.files = fresh.files
         t.small = fresh.small
         t.readError = fresh.readError
-        t.ownReported = fresh.ownReported
-        t.ownLogical = fresh.ownLogical
-        t.ownItems = fresh.ownItems
         t.ownCredit = fresh.ownCredit
         t.ownHardLinkAlloc = fresh.ownHardLinkAlloc
         t.groupKeys = fresh.groupKeys

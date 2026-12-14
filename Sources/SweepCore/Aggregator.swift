@@ -20,14 +20,20 @@ public enum Aggregator {
     }
 
     /// Recomputes every node's sums below and including `top`, children before parents.
+    /// Walks depth first with one entry per level, so a 14-million-folder tree needs no list
+    /// of every node.
     static func rollUp(_ top: DirNode) {
-        var order: [DirNode] = []
-        var stack = [top]
-        while let d = stack.popLast() {
-            order.append(d)
-            stack.append(contentsOf: d.dirs)
+        var stack: [(node: DirNode, next: Int)] = [(top, 0)]
+        while let last = stack.indices.last {
+            let (d, i) = stack[last]
+            if i < d.dirs.count {
+                stack[last].next = i + 1
+                stack.append((d.dirs[i], 0))
+            } else {
+                d.retotal()
+                stack.removeLast()
+            }
         }
-        for d in order.reversed() { d.retotal() }
     }
 
     /// Re-totals `nodes` and every ancestor up to the root, deepest first, so each one sums

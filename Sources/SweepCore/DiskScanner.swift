@@ -219,9 +219,6 @@ public final class DiskScanner: @unchecked Sendable {
         node.files = l.files
         node.small = l.small
         node.readError = l.error
-        node.ownReported = l.bytes
-        node.ownLogical = l.logical
-        node.ownItems = l.files.count + l.small.count
         node.ownCredit = l.credit
         node.ownHardLinkAlloc = l.hardLinkAlloc
         node.groupKeys = l.groupKeys
