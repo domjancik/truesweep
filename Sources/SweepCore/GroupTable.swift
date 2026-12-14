@@ -1,65 +1,142 @@
 import os
 
-/// Hard-link inodes and APFS clone groups seen during a scan, one entry per inode or clone id
-/// rather than per path. Workers write into it concurrently; shards keep lock contention low.
+/// Hard-link inodes and APFS clone groups in a tree, one entry per inode or clone id.
+/// Each group lists the directories its members sit in, so a refreshed branch can drop and
+/// re-add its members and the group's credit can move to its new lowest common ancestor.
+/// Workers write into it concurrently during a scan; shards keep lock contention low.
+/// Everything else (settling, refreshes) runs on one thread.
 final class GroupTable: @unchecked Sendable {
     struct Group {
-        var seen: UInt32
-        let expected: UInt32
+        /// Paths the volume reports for the inode or clone id (link count or clone refcount).
+        var expected: UInt32
         /// Bytes freed once every member is deleted.
-        let credit: Int64
+        var credit: Int64
         /// Allocated size of one member, for the hard-link breakdown.
-        let alloc: Int64
-        unowned(unsafe) var lca: DirNode
+        var alloc: Int64
+        /// One entry per member path; a directory holding two links appears twice.
+        var members: ContiguousArray<Unmanaged<DirNode>> = []
+        /// Where `settle` last put this group's credit, and how much.
+        var creditedAt: Unmanaged<DirNode>?
+        var creditedAmount: Int64 = 0
+        var creditedAlloc: Int64 = 0
     }
 
     private final class Shard {
         var lock = os_unfair_lock()
-        var inodes: [UInt64: Group] = [:]
-        var clones: [UInt64: Group] = [:]
+        var groups: [GroupKey: Group] = [:]
     }
 
     private let shards: [Shard] = (0..<64).map { _ in Shard() }
 
-    private func shard(_ key: UInt64) -> Shard {
-        shards[Int((key &* 0x9E37_79B9_7F4A_7C15) >> 58)]
+    private func shard(_ key: GroupKey) -> Shard {
+        shards[Int((key.raw &* 0x9E37_79B9_7F4A_7C15) >> 58)]
     }
 
-    func addHardLink(fileID: UInt64, linkCount: UInt32, exclusive: Int64, alloc: Int64, at dir: DirNode) {
-        let s = shard(fileID)
+    /// Records one member path. The newest reading of the group's counts wins, so a re-read
+    /// member brings a changed link count or refcount with it.
+    func add(_ key: GroupKey, expected: UInt32, credit: Int64, alloc: Int64, at dir: DirNode) {
+        let s = shard(key)
         os_unfair_lock_lock(&s.lock)
-        Self.add(&s.inodes, key: fileID, expected: linkCount, credit: exclusive, alloc: alloc, at: dir)
+        Self.append(&s.groups, key, expected: expected, credit: credit, alloc: alloc, member: Unmanaged.passUnretained(dir))
         os_unfair_lock_unlock(&s.lock)
     }
 
-    func addClone(cloneID: UInt64, refCount: UInt32, shared: Int64, at dir: DirNode) {
-        let s = shard(cloneID)
-        os_unfair_lock_lock(&s.lock)
-        Self.add(&s.clones, key: cloneID, expected: refCount, credit: shared, alloc: 0, at: dir)
-        os_unfair_lock_unlock(&s.lock)
-    }
-
-    private static func add(
-        _ table: inout [UInt64: Group], key: UInt64, expected: UInt32, credit: Int64, alloc: Int64, at dir: DirNode
+    private static func append(
+        _ table: inout [GroupKey: Group], _ key: GroupKey, expected: UInt32, credit: Int64, alloc: Int64,
+        member: Unmanaged<DirNode>
     ) {
-        if var g = table[key] {
-            g.seen += 1
-            g.lca = Aggregator.lowestCommonAncestor(g.lca, dir)
-            table[key] = g
+        if table[key] == nil {
+            table[key] = Group(expected: expected, credit: credit, alloc: alloc)
         } else {
-            table[key] = Group(seen: 1, expected: expected, credit: credit, alloc: alloc, lca: dir)
+            table[key]!.expected = expected
+            table[key]!.credit = credit
+            table[key]!.alloc = alloc
         }
+        table[key]!.members.append(member)
     }
 
-    func forEachInode(_ body: (UInt64, Group) -> Void) {
-        for s in shards { for (k, g) in s.inodes { body(k, g) } }
+    /// Drops one member path in `dir`.
+    func removeMember(_ key: GroupKey, in dir: DirNode) {
+        let s = shard(key)
+        guard let i = s.groups[key]?.members.firstIndex(where: { $0.takeUnretainedValue() === dir }) else { return }
+        s.groups[key]!.members.remove(at: i)
     }
 
-    func forEachClone(_ body: (Group) -> Void) {
-        for s in shards { for g in s.clones.values { body(g) } }
+    /// Moves every member of `other` into this table. Members recorded in `standIn` are
+    /// recorded in `target` instead. Returns the keys it touched.
+    func merge(_ other: GroupTable, replacing standIn: DirNode, with target: DirNode) -> [GroupKey] {
+        var keys: [GroupKey] = []
+        for os in other.shards {
+            for (key, g) in os.groups {
+                keys.append(key)
+                let s = shard(key)
+                for m in g.members {
+                    let member = m.takeUnretainedValue() === standIn ? Unmanaged.passUnretained(target) : m
+                    Self.append(&s.groups, key, expected: g.expected, credit: g.credit, alloc: g.alloc, member: member)
+                }
+            }
+        }
+        return keys
     }
 
-    func inode(_ fileID: UInt64) -> Group? {
-        shard(fileID).inodes[fileID]
+    func group(_ key: GroupKey) -> Group? {
+        shard(key).groups[key]
+    }
+
+    var count: Int { shards.reduce(0) { $0 + $1.groups.count } }
+
+    func allKeys() -> [GroupKey] {
+        shards.flatMap { Array($0.groups.keys) }
+    }
+
+    /// Puts each group's credit at the lowest common ancestor of its members when every member
+    /// is in the tree, and takes back credit it placed earlier. Returns the directories whose
+    /// `groupCredit` changed; their sums and their ancestors' need re-totalling.
+    @discardableResult
+    func settle<Keys: Sequence>(_ keys: Keys) -> [DirNode] where Keys.Element == GroupKey {
+        var changed: [ObjectIdentifier: DirNode] = [:]
+        for key in keys {
+            let s = shard(key)
+            guard var g = s.groups[key] else { continue }
+            if let at = g.creditedAt?.takeUnretainedValue() {
+                at.groupCredit -= g.creditedAmount
+                at.hardLinkCredit -= g.creditedAlloc
+                if !at.isDetached { changed[ObjectIdentifier(at)] = at }
+                g.creditedAt = nil
+                g.creditedAmount = 0
+                g.creditedAlloc = 0
+            }
+            if g.members.isEmpty {
+                s.groups[key] = nil
+                continue
+            }
+            // Hard-linked clone members are never registered, so such groups stay incomplete.
+            if g.members.count >= Int(g.expected) {
+                var lca = g.members[0].takeUnretainedValue()
+                for m in g.members.dropFirst() { lca = Aggregator.lowestCommonAncestor(lca, m.takeUnretainedValue()) }
+                lca.groupCredit += g.credit
+                g.creditedAmount = g.credit
+                if !key.isClone {
+                    lca.hardLinkCredit += g.alloc
+                    g.creditedAlloc = g.alloc
+                }
+                g.creditedAt = Unmanaged.passUnretained(lca)
+                changed[ObjectIdentifier(lca)] = lca
+            }
+            if !key.isClone {
+                // Named hard-linked files report how many of their links escape the tree.
+                let outside = UInt32(max(0, Int(g.expected) - g.members.count))
+                var seen = Set<ObjectIdentifier>()
+                for m in g.members {
+                    let d = m.takeUnretainedValue()
+                    guard seen.insert(ObjectIdentifier(d)).inserted else { continue }
+                    for i in d.files.indices where d.files[i].isHardLinked && d.files[i].fileID == key.id {
+                        d.files[i].linksOutsideScan = outside
+                    }
+                }
+            }
+            s.groups[key] = g
+        }
+        return Array(changed.values)
     }
 }

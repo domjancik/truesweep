@@ -62,17 +62,19 @@ public final class DirNode: @unchecked Sendable {
     /// Set when the directory sits on another volume and was not descended into.
     public internal(set) var isMountPoint = false
 
-    // Totals for this subtree, filled by `Aggregator`.
+    /// Sums over this subtree, filled by `Aggregator` and kept current by `LiveTree`.
+    var totals = Totals()
+
     /// Sum of allocated bytes over every path below, counting each hard link and clone in full.
-    public internal(set) var reportedSize: Int64 = 0
+    public var reportedSize: Int64 { totals.reported }
     /// Bytes the volume gets back when this whole directory is deleted.
-    public internal(set) var reclaimableSize: Int64 = 0
-    public internal(set) var logicalSize: Int64 = 0
-    public internal(set) var itemCount: Int = 0
+    public var reclaimableSize: Int64 { totals.reclaimable }
+    public var logicalSize: Int64 { totals.logical }
+    public var itemCount: Int { totals.items }
     /// Reported bytes held by hard links whose other links are outside this directory.
-    public internal(set) var hardLinkSharedSize: Int64 = 0
+    public var hardLinkSharedSize: Int64 { max(0, totals.hardLinkAlloc - totals.hardLinkCredit) }
     /// Reported bytes shared with clones/snapshots outside this directory.
-    public internal(set) var cloneSharedSize: Int64 = 0
+    public var cloneSharedSize: Int64 { max(0, sharedSize - hardLinkSharedSize) }
 
     /// Folders below (and including) this one not read yet. 0 once this subtree is fully scanned.
     public internal(set) var pendingDirs = 0
@@ -82,12 +84,25 @@ public final class DirNode: @unchecked Sendable {
     var ownReported: Int64 = 0
     var ownLogical: Int64 = 0
     var ownItems = 0
-    /// Freed bytes credited here: own unshared files plus shared groups whose every member is below.
+    /// Bytes this directory's own unshared files free.
     var ownCredit: Int64 = 0
     var ownHardLinkAlloc: Int64 = 0
+    /// Shared data credited here because every member of its group is below; set by `GroupTable.settle`.
+    var groupCredit: Int64 = 0
+    /// Of `groupCredit`, the allocated size of hard-linked inodes, for the hard-link breakdown.
     var hardLinkCredit: Int64 = 0
-    /// Only set on the root while hard-link/clone groups are still unresolved.
+    /// Hard-link and clone groups this directory's own files belong to, one key per file.
+    var groupKeys: [GroupKey] = []
+    /// Set on the root: every hard-link and clone group in the tree, kept for live updates.
     var groups: GroupTable?
+    /// Set when the directory left the tree, so stale group pointers to it are recognised.
+    var isDetached = false
+
+    /// This directory's own contribution to its subtree sums.
+    var own: Totals {
+        Totals(reported: ownReported, reclaimable: ownCredit + groupCredit, logical: ownLogical,
+               items: ownItems + dirs.count, hardLinkAlloc: ownHardLinkAlloc, hardLinkCredit: hardLinkCredit)
+    }
 
     public init(name: String, parent: DirNode?) {
         self.name = name
@@ -119,15 +134,58 @@ public final class DirNode: @unchecked Sendable {
         dirs.removeAll { $0 === child }
     }
 
-    func removeFile(named name: String) {
-        guard let i = files.firstIndex(where: { $0.name == name }) else { return }
+    /// Removes a named file; returns it so its group membership can be dropped.
+    func removeFile(named name: String) -> FileEntry? {
+        guard let i = files.firstIndex(where: { $0.name == name }) else { return nil }
         let f = files.remove(at: i)
         ownReported -= f.allocSize
         ownLogical -= f.logicalSize
         ownItems -= 1
         ownCredit -= f.reclaimable
         if f.isHardLinked { ownHardLinkAlloc -= f.allocSize }
+        return f
     }
+
+    /// Moves a directory scanned under a stand-in node to this node (same name and depth).
+    func adopt(_ child: DirNode) {
+        child.parent = self
+    }
+
+    /// Recomputes `totals` from `own` and the children's totals.
+    func retotal() {
+        var t = own
+        for c in dirs { t += c.totals }
+        totals = t
+    }
+}
+
+/// Subtree sums. Every field is a plain sum, so a change anywhere moves the ancestors' sums by
+/// the same amount.
+struct Totals: Equatable {
+    var reported: Int64 = 0
+    var reclaimable: Int64 = 0
+    var logical: Int64 = 0
+    var items = 0
+    var hardLinkAlloc: Int64 = 0
+    var hardLinkCredit: Int64 = 0
+
+    static func += (a: inout Totals, b: Totals) {
+        a.reported += b.reported
+        a.reclaimable += b.reclaimable
+        a.logical += b.logical
+        a.items += b.items
+        a.hardLinkAlloc += b.hardLinkAlloc
+        a.hardLinkCredit += b.hardLinkCredit
+    }
+}
+
+/// A hard-linked inode (file id) or an APFS clone group (clone id, tagged with the top bit).
+struct GroupKey: Hashable {
+    let raw: UInt64
+    static func inode(_ id: UInt64) -> GroupKey { GroupKey(raw: id & ~(1 << 63)) }
+    static func clone(_ id: UInt64) -> GroupKey { GroupKey(raw: id | (1 << 63)) }
+    var isClone: Bool { raw & (1 << 63) != 0 }
+    var id: UInt64 { raw & ~(1 << 63) }
 }
 
 public enum ScanItem {

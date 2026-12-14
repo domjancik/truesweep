@@ -10,69 +10,35 @@ import Foundation
 ///   lives inside D, credited at the members' lowest common ancestor.
 /// Anything that cannot be proven to free stays out, so the number is a lower bound.
 public enum Aggregator {
+    /// Credits shared groups and totals the tree. The group table stays on the root, so
+    /// `LiveTree` can later refresh a branch and move credit where it belongs.
     public static func compute(_ root: DirNode) {
         if let groups = root.groups {
-            resolve(groups, root: root)
-            root.groups = nil
+            groups.settle(groups.allKeys())
         }
         rollUp(root)
     }
 
-    private static func resolve(_ groups: GroupTable, root: DirNode) {
-        groups.forEachInode { _, g in
-            guard g.seen >= g.expected else { return }
-            g.lca.ownCredit += g.credit
-            g.lca.hardLinkCredit += g.alloc
-        }
-        groups.forEachClone { g in
-            // Hard-linked clone members are never registered, so such groups stay incomplete.
-            guard g.seen >= g.expected else { return }
-            g.lca.ownCredit += g.credit
-        }
-
-        // Named hard-linked files report how many of their links escape the scan.
-        var stack = [root]
-        while let d = stack.popLast() {
-            stack.append(contentsOf: d.dirs)
-            for i in d.files.indices where d.files[i].isHardLinked {
-                if let g = groups.inode(d.files[i].fileID), g.expected > g.seen {
-                    d.files[i].linksOutsideScan = g.expected - g.seen
-                }
-            }
-        }
-    }
-
-    private static func rollUp(_ root: DirNode) {
+    /// Recomputes every node's sums below and including `top`, children before parents.
+    static func rollUp(_ top: DirNode) {
         var order: [DirNode] = []
-        var subtreeHardLinkCredit: [ObjectIdentifier: Int64] = [:]
-        var stack = [root]
+        var stack = [top]
         while let d = stack.popLast() {
             order.append(d)
-            d.reportedSize = d.ownReported
-            d.reclaimableSize = d.ownCredit
-            d.logicalSize = d.ownLogical
-            d.itemCount = d.ownItems + d.dirs.count
-            d.hardLinkSharedSize = d.ownHardLinkAlloc
-            if d.hardLinkCredit != 0 { subtreeHardLinkCredit[ObjectIdentifier(d)] = d.hardLinkCredit }
             stack.append(contentsOf: d.dirs)
         }
-        // Children always come after their parent in `order`.
-        for d in order.reversed() {
-            guard let p = d.parent else { continue }
-            p.reportedSize += d.reportedSize
-            p.reclaimableSize += d.reclaimableSize
-            p.logicalSize += d.logicalSize
-            p.itemCount += d.itemCount
-            p.hardLinkSharedSize += d.hardLinkSharedSize
-            if let c = subtreeHardLinkCredit[ObjectIdentifier(d)] {
-                subtreeHardLinkCredit[ObjectIdentifier(p), default: 0] += c
-            }
+        for d in order.reversed() { d.retotal() }
+    }
+
+    /// Re-totals `nodes` and every ancestor up to the root, deepest first, so each one sums
+    /// children that are already current.
+    static func retotal(_ nodes: [DirNode]) {
+        var pending: [ObjectIdentifier: DirNode] = [:]
+        for n in nodes where !n.isDetached {
+            var x: DirNode? = n
+            while let d = x, pending.updateValue(d, forKey: ObjectIdentifier(d)) == nil { x = d.parent }
         }
-        for d in order {
-            let credit = subtreeHardLinkCredit[ObjectIdentifier(d)] ?? 0
-            d.hardLinkSharedSize = max(0, d.hardLinkSharedSize - credit)
-            d.cloneSharedSize = max(0, d.sharedSize - d.hardLinkSharedSize)
-        }
+        for d in pending.values.sorted(by: { $0.depth > $1.depth }) { d.retotal() }
     }
 
     static func lowestCommonAncestor(_ a: DirNode, _ b: DirNode) -> DirNode {
@@ -86,16 +52,71 @@ public enum Aggregator {
         return x
     }
 
-    /// Drops deleted items from the tree and re-totals once. Shared data whose remaining copies are
-    /// now all inside one folder is not re-credited, so totals stay a lower bound until a rescan.
-    public static func remove(_ items: [ScanItem], root: DirNode) {
+    /// Drops deleted items from the tree, moves the credit of every group they belonged to,
+    /// and re-totals the affected branches. Returns the directories outside the deleted items
+    /// that hold other members of those groups: their link counts and refcounts dropped, so
+    /// re-reading them (`LiveTree.refresh`) makes the totals exact again.
+    @discardableResult
+    public static func remove(_ items: [ScanItem], root: DirNode) -> [DirNode] {
+        var touched = Set<GroupKey>()
+        var changed: [DirNode] = []
         for item in items {
             switch item {
-            case .dir(let d): d.parent?.detachChild(d)
-            case .file(let f, let p): p.removeFile(named: f.name)
+            case .dir(let d):
+                guard let p = d.parent, !d.isDetached else { continue }
+                p.detachChild(d)
+                touched.formUnion(detachMembers(of: d, groups: root.groups))
+                changed.append(p)
+            case .file(let f, let p):
+                guard let removed = p.removeFile(named: f.name) else { continue }
+                if let key = groupKey(of: removed), let groups = root.groups {
+                    groups.removeMember(key, in: p)
+                    if let i = p.groupKeys.firstIndex(of: key) { p.groupKeys.remove(at: i) }
+                    touched.insert(key)
+                }
+                changed.append(p)
             case .smallFiles: continue
             }
         }
-        rollUp(root)
+        guard let groups = root.groups else {
+            rollUp(root)
+            return []
+        }
+        changed += groups.settle(touched)
+        retotal(changed)
+        return membersOf(touched, groups: groups)
+    }
+
+    static func groupKey(of f: FileEntry) -> GroupKey? {
+        if f.isHardLinked { return .inode(f.fileID) }
+        if f.isCloneGroupMember { return .clone(f.cloneID) }
+        return nil
+    }
+
+    /// Marks a subtree detached and removes its members from `groups`. Returns the keys touched.
+    static func detachMembers(of top: DirNode, groups: GroupTable?) -> Set<GroupKey> {
+        var touched = Set<GroupKey>()
+        var stack = [top]
+        while let d = stack.popLast() {
+            d.isDetached = true
+            for key in d.groupKeys {
+                groups?.removeMember(key, in: d)
+                touched.insert(key)
+            }
+            stack.append(contentsOf: d.dirs)
+        }
+        return touched
+    }
+
+    /// Directories that still hold members of `keys`.
+    static func membersOf<Keys: Sequence>(_ keys: Keys, groups: GroupTable) -> [DirNode] where Keys.Element == GroupKey {
+        var out: [ObjectIdentifier: DirNode] = [:]
+        for key in keys {
+            for m in groups.group(key)?.members ?? [] {
+                let d = m.takeUnretainedValue()
+                out[ObjectIdentifier(d)] = d
+            }
+        }
+        return Array(out.values)
     }
 }

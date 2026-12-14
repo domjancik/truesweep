@@ -40,6 +40,7 @@ private struct Listing {
     var logical: Int64 = 0
     var credit: Int64 = 0
     var hardLinkAlloc: Int64 = 0
+    var groupKeys: [GroupKey] = []
     var error: Int32 = 0
 }
 
@@ -65,7 +66,9 @@ public final class DiskScanner: @unchecked Sendable {
     private var cancelled = false
     private var progress = ScanProgress(files: 0, dirs: 0, reportedBytes: 0, errors: 0, currentPath: "", finished: false)
     private var rootDev: Int32 = 0
-    private let groups = GroupTable()
+    let groups = GroupTable()
+    /// Branch scans only: subfolders of the root that keep their existing nodes and are not read.
+    private let skipChildren: Set<String>
 
     /// - Parameter keepFilesAbove: files smaller than this are folded into per-directory totals
     ///   (shared ones keep an unnamed record). 0 keeps every file as a named entry.
@@ -78,8 +81,20 @@ public final class DiskScanner: @unchecked Sendable {
             self.rootPath = rootPath
         }
         self.threadCount = max(1, min(threads, 32))
+        self.skipChildren = []
         self.root = DirNode(name: self.rootPath, parent: nil)
         root.groups = groups
+        root.pendingDirs = 1
+    }
+
+    /// Scans the folder `target` stands for into a detached stand-in node with the same name and
+    /// parent, for `LiveTree` to merge. Subfolders named in `skipChildren` are listed but not read.
+    init(branch target: DirNode, path: String, skipChildren: Set<String>, keepFilesAbove: Int64, threads: Int) {
+        self.keepFilesAbove = keepFilesAbove
+        self.rootPath = path
+        self.threadCount = max(1, min(threads, 32))
+        self.skipChildren = skipChildren
+        self.root = DirNode(name: target.name, parent: target.parent)
         root.pendingDirs = 1
     }
 
@@ -197,24 +212,28 @@ public final class DiskScanner: @unchecked Sendable {
         node.ownItems = l.files.count + l.small.count
         node.ownCredit = l.credit
         node.ownHardLinkAlloc = l.hardLinkAlloc
+        node.groupKeys = l.groupKeys
+
+        // A branch scan reads only the root's subfolders it does not already have.
+        let children = node === root && !skipChildren.isEmpty
+            ? l.children.filter { !skipChildren.contains($0.0.name) }
+            : l.children
 
         // Live totals. Shared-data credits arrive only in `Aggregator.compute`, so `reclaimableSize`
-        // is a lower bound until then.
-        let pendingDelta = l.children.count - 1
-        let items = node.ownItems + l.dirs.count
+        // is a lower bound until then. A branch scan's root is not in the tree yet; stop there.
+        let pendingDelta = children.count - 1
+        let delta = Totals(reported: l.bytes, reclaimable: l.credit, logical: l.logical,
+                           items: node.ownItems + l.dirs.count, hardLinkAlloc: l.hardLinkAlloc)
         var a: DirNode? = node
         while let x = a {
-            x.reportedSize += l.bytes
-            x.reclaimableSize += l.credit
-            x.logicalSize += l.logical
-            x.itemCount += items
+            x.totals += delta
             x.pendingDirs += pendingDelta
-            a = x.parent
+            a = x === root ? nil : x.parent
         }
-        for (child, _) in l.children { child.pendingDirs = 1 }
+        for (child, _) in children { child.pendingDirs = 1 }
 
         // The root's subfolders each start a lane; deeper folders stay in their parent's lane.
-        for child in l.children {
+        for child in children {
             let target: Int
             if node === root {
                 target = lanes.count
@@ -314,13 +333,15 @@ public final class DiskScanner: @unchecked Sendable {
                     let shared = entry.isHardLinked || entry.isCloneGroupMember
                     if entry.isHardLinked {
                         l.hardLinkAlloc += alloc
-                        groups.addHardLink(fileID: fileID, linkCount: entry.linkCount,
-                                           exclusive: entry.exclusiveBytes, alloc: alloc, at: node)
+                        groups.add(.inode(fileID), expected: entry.linkCount,
+                                   credit: entry.exclusiveBytes, alloc: alloc, at: node)
+                        l.groupKeys.append(.inode(fileID))
                     } else {
                         entry.reclaimable = entry.exclusiveBytes
                         l.credit += entry.reclaimable
                         if entry.isCloneGroupMember {
-                            groups.addClone(cloneID: cloneID, refCount: refCnt, shared: entry.sharedBytes, at: node)
+                            groups.add(.clone(cloneID), expected: refCnt, credit: entry.sharedBytes, alloc: 0, at: node)
+                            l.groupKeys.append(.clone(cloneID))
                         }
                     }
                     if alloc >= keepFilesAbove {
